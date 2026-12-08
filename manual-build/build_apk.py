@@ -5,7 +5,7 @@ which the Gradle daemon needs). Uses aapt2 + kotlinc + d8 + zipalign + apksigner
 import os, re, shutil, subprocess, sys, zipfile
 import xml.etree.ElementTree as ET
 
-APP = os.path.expanduser("~/workspace/goals/ai/yiwei-ai-app")
+APP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MB = os.path.join(APP, "manual-build")
 SDK = os.path.expanduser("~/Android/Sdk")
 BT = os.path.join(SDK, "build-tools", "36.0.0")
@@ -29,6 +29,7 @@ if _JDK is None:
     raise SystemExit("no JDK 17 found (tried ~/workspace/tools/android-build/jdk17, /usr/lib/jvm/java-17-openjdk-amd64)")
 os.environ["PATH"] = os.path.join(_JDK, "bin") + os.pathsep + os.environ.get("PATH", "")
 JAVA = os.path.join(_JDK, "bin", "java")
+JAVAC = os.path.join(_JDK, "bin", "javac")
 KEYTOOL = os.path.join(_JDK, "bin", "keytool")
 
 GEN = os.path.join(APP, "src-tauri", "gen", "android")
@@ -73,6 +74,18 @@ def merge_manifests():
     def add_unique(parent, el):
         for ex in parent:
             if akey(ex) == akey(el):
+                # Same element declared in several library manifests (e.g.
+                # androidx.startup.InitializationProvider, tools:node="merge"):
+                # AGP merges their children (the per-library meta-data
+                # initializers). Dropping the later declarations loses
+                # initializers -- build14 first crashed at startup on the
+                # missing ProcessLifecycleInitializer meta-data, because
+                # only emoji2's EmojiCompatInitializer survived the merge.
+                for sub in el:
+                    for attr in list(sub.attrib):
+                        if attr.startswith(f"{{{TOOLS_NS}}}"):
+                            del sub.attrib[attr]
+                    add_unique(ex, sub)
                 return
         parent.append(el)
 
@@ -111,6 +124,23 @@ def merge_manifests():
     os.makedirs(os.path.dirname(out), exist_ok=True)
     with open(out, "w") as f:
         f.write('<?xml version="1.0" encoding="utf-8"?>\n' + xml)
+    # Guard: every androidx.startup initializer declared by a library must
+    # survive the merge, or the app dies in InitializationProvider.onCreate.
+    have = set()
+    for app_el2 in root.iter("application"):
+        for ch in app_el2:
+            if ch.tag == "provider" and ch.get(f"{{{ANDROID_NS}}}name") == \
+                    "androidx.startup.InitializationProvider":
+                for sub in ch:
+                    if sub.tag == "meta-data":
+                        have.add(sub.get(f"{{{ANDROID_NS}}}name"))
+    need = {"androidx.emoji2.text.EmojiCompatInitializer",
+            "androidx.lifecycle.ProcessLifecycleInitializer",
+            "androidx.profileinstaller.ProfileInstallerInitializer"}
+    if not need <= have:
+        raise SystemExit(
+            "merged manifest lost startup initializers: missing "
+            + ", ".join(sorted(need - have)))
     return out
 
 def _ver_key(v):
@@ -313,6 +343,40 @@ def compile_kotlin(gen_r):
     run(cmd)
     return classes
 
+def compile_java(gen_r, classes):
+    """Compile the aapt2-generated .java sources (R.java, BuildConfig.java,
+    Manifest.java) with javac, into the same classes/ dir, before d8.
+
+    kotlinc 2.2.10 silently discards ALL .java inputs (exit code 0, no
+    warning) -- verified 2026-12-08: even a trivial Foo.java passed to
+    kotlinc produced no Foo.class. The R classes were therefore missing
+    from dex and the app crashed at startup in InitializationProvider
+    .onCreate (NoClassDefFoundError: androidx.startup.R$string).
+    NOTE: -encoding UTF-8 is required: R.java comments contain non-ASCII
+    characters and javac otherwise fails with an encoding error.
+    """
+    java_srcs = []
+    for root, _, files in os.walk(gen_r):
+        for fn in files:
+            if fn.endswith(".java"):
+                java_srcs.append(os.path.join(root, fn))
+    if not java_srcs:
+        raise SystemExit("no generated .java sources found under gen-r")
+    print(f"javac sources: {len(java_srcs)} java", flush=True)
+    cmd = [JAVAC, "-encoding", "UTF-8", "-cp", ANDROID_JAR,
+           "-d", classes] + sorted(java_srcs)
+    run(cmd)
+    # fail loudly if javac produced nothing (same silent-drop class of bug)
+    got = []
+    for root, _, files in os.walk(classes):
+        for fn in files:
+            if fn in ("R.class", "R$string.class", "BuildConfig.class"):
+                got.append(os.path.join(root, fn))
+    if not got:
+        raise SystemExit("javac produced no R/BuildConfig classes -- aborting")
+    print(f"javac OK: {len(got)} R/BuildConfig classes in {classes}", flush=True)
+    return classes
+
 def dex(classes):
     dex_out = os.path.join(OUT, "dex")
     shutil.rmtree(dex_out, ignore_errors=True)
@@ -393,8 +457,12 @@ REQUIRED_DEX_CLASSES = [
     # 其它关键类
     "Lcom/journeyapps/barcodescanner/DecoratedBarcodeView;",
     "Landroidx/emoji2/text/EmojiCompatInitializer;",
-    "Lme/yiwei/ai/MainActivity;",
-    "Lme/yiwei/ai/YiweiStartupToast;",
+    # R / BuildConfig classes (kotlinc silently dropped ALL generated .java
+    # in build13 -> dex had 0 R classes -> startup NoClassDefFoundError)
+    "Lme/yiwei/ai/R;",
+    "Landroidx/startup/R$string;",
+    "Landroidx/appcompat/R;",
+    "Lme/yiwei/ai/BuildConfig;",
 ]
 
 def _dex_defined_classes(dex_path):
@@ -507,6 +575,7 @@ def main():
     linked_apk, gen_r = compile_resources(manifest, pkgs)
     write_buildconfigs(gen_r)
     classes = compile_kotlin(gen_r)
+    compile_java(gen_r, classes)
     dex_out = dex(classes)
     verify_dex_classes(dex_out)
     apk = package_apk(linked_apk, dex_out)
