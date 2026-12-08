@@ -368,3 +368,18 @@ Node v24.22.1、npm 10.9.4；JDK 17.0.21.1（`JAVA_HOME=/usr/lib/jvm/java-17-ope
 - 若还闪退：设置 → 导出诊断日志 → 复制发回（不用接电脑跑 adb）；
   或仍可提供 `adb logcat -d | grep -i -E "yiwei|tauri|AndroidRuntime"`。
 - 扫码（同步二维码）与表情相关路径之前没法测，新版补类后也请顺带试一下。
+
+---
+
+## 2026-12-08 合并上游 v0.6.0（ldjx7/multi-agent-account-manager）
+
+- 基线验证（实测，非口径）：fork 底子是 **v0.2.4**（不是 v0.2.1）。证据：fork 与 v0.2.4 的逐文件差异远小于与 v0.2.1 的——`main.ts` 100 行 vs 239 行、`styles.css` 22 行 vs 112 行、`lib.rs` 79 行 vs 146 行、`session_manager.rs` 60 行 vs 204 行、`providers.rs` 0 行 vs 5 行。
+- 上游 v0.2.4→v0.6.0：168 个文件，+95,594 / -15,443 行。新增：浏览器伴侣扩展（跳过，不在安卓范围）、代理池云同步与动态轮换、全局笔记本、外部消息通道、热更新多语言（`src/i18n.ts` + `src/locales/en.ts`）、Cue / 小豆 / Dot 三个新服务商、sing-box sidecar（桌面专属）、协议直连客户端（`protocol_*`）。
+- 合并方法：三路合并（`git merge-file`，base=v0.2.4、ours=fork、theirs=v0.6.0）+ 全树重命名扫尾（`maam`/`叠号`/`com.ldjx` → `yiwei`/`一维AI`/`me.yiwei.ai`，含注入 JS 的 `__maam*` 全局变量、`MAAM_*` 环境变量、localStorage 键、同步文件名与 URI scheme）。上游把 `session_manager.rs` 里的 `export_sync_bundle` 整体移位、`render()` 重构成微信式三 tab（消息/联系人/我），导致三路合并出现错位冲突，逐处人工处理，未整文件覆盖。
+- 一维AI 定制全部保留：包名 `me.yiwei.ai`、应用名一维AI、景泰蓝 `#1C5A8C` + Noto Sans SC + 双主题、额度总览看板（改挂到移动端“我”页顶部，旧版 middle-column 已不存在）、健康检查、自动批准守则、PBKDF2+AES-GCM 加密备份、指纹/PIN 应用锁、`startup_guard` 启动降级（`catch_unwind` + 原生对话框，不再 `expect`）、中转默认地址仍为空、`yiwei-sync.yiwei` / `yiwei-sync://` 命名。另修复一处旧问题：6 个 `yiwei::*` 命令此前未进 `build.rs` APP_COMMANDS 与 capability，本次已补齐（此前前端 invoke 会被能力系统拒绝）。
+- 代理（v0.6.0 实测结论，见 README）：`SUPPORTS_ACCOUNT_PROXY` 改为全平台 `true`；Android 上打开带代理的账号时经 `ProxyController.setProxyOverride` 挂全局代理、关闭时清除——**不是每 profile 独立代理**，同时开两个账号后开的会覆盖先开的；不支持带 `user:pass@` 的代理；sing-box 动态轮换与 TUN 是桌面专属，Android 上为空实现。
+- 新功能上安卓评估：全局笔记本（纯 Rust + 前端，可用；入口在“我”页）；外部消息通道（`im_channel` 模块 `cfg(desktop)`，Android 上命令为占位返回，设置页入口在移动端不展示/不可用）；热更新多语言（纯前端，可用，中文为源语言、英文走 `locales/en.ts`）；Cue / 小豆 / Dot（WebView 账号流程与 Muse/Hark 同路，OAuth 回调经新增的 `OAuthCallbackActivity`，scheme 为 `hark-desktop` / `cue` / `cuedev`）。
+- 跳过（有意）：`browser-extension/`、桌面设置弹窗与 `tauri.desktop.conf.json`、iOS 全屏适配与 iOS 插件/图标、`scripts/fetch-sing-box.mjs`、上游作者的社区/赞助图片与 `community.json`、`docs/screenshots/` 新增截图、`.github/workflows/release.yml`（桌面发布流，fork 已删）。
+- 验证：`npm run build`（tsc + vite）通过，`dist` 含一维看板与 `yiwei_export_diagnostics`；`cargo check --target aarch64-linux-android` 通过，仅 8 条上游代码的 dead_code 警告；`Cargo.lock` 已更新（新依赖 `serde_yaml` / `snow` / `futures-util` / `tauri-plugin-notification` / `reqwest` rustls / `tokio-tungstenite` / `rustls` / `webpki-roots`）；`package-lock.json` 已更新（新增 `pdfjs-dist`）。
+- 未做（下一阶段）：闪退修复补丁（`fix-build-apk.patch`，R 类缺失）未应用；Liquid Glass 未做；未重建 APK。Kotlin 侧（插件 4 个文件 + 新增 `OAuthCallbackActivity.kt`）合并零冲突，但未单独编译验证，随下一阶段重建 APK 时验证。
+- 构建环境备注：本次 `cargo check` 需补 `AR_aarch64_linux_android` / `RANLIB_aarch64_linux_android` 指向 NDK 的 `llvm-ar` / `llvm-ranlib`（NDK 30 没有 `aarch64-linux-android-ar`；新依赖 `aws-lc-rs` 的 cc-rs 构建需要 `ar`）。

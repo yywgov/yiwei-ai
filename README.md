@@ -11,6 +11,9 @@
 | --- | --- |
 | **Muse · Meta** | 独立会话隔离、邮箱识别、额度明细同步 |
 | **Hark** | 独立会话隔离、额度 / 余额同步 |
+| **Cue · Manus** | 上游 v0.6.0 新增；浏览器 / 扫码登录、额度同步 |
+| **小豆 · 豆包** | 上游 v0.6.0 新增；扫码 / 短信登录 |
+| **ChatGPT · Dot** | 上游 v0.6.0 新增；浏览器 OAuth 登录 |
 
 ## 核心能力（继承自原项目，Android 上实测保留）
 
@@ -32,13 +35,27 @@
 
 景泰蓝 `#1C5A8C` 主色、Noto Sans SC、圆角 16–20px、深色 + 浅色双主题，见 `src/yiwei.css`。原项目样式未动，只新增一维看板样式。
 
-## 诚实说明：Android 上每账号单独代理
+## 诚实说明：Android 上每账号单独代理（v0.6.0 之后有变化）
 
-原项目在 Android 上**不支持**每账号单独代理（`SUPPORTS_ACCOUNT_PROXY` 仅 macOS / Windows / iOS 为真；Android WebView `MULTI_PROFILE` 没有每 profile 代理接口）。
-本 fork 如实保留这一限制：代理地址仍可保存、仍可测速，但 Android 上打开账号时走系统网络，不会按账号切换出口。
-如需每账号不同出口，请用系统级分应用代理或等后续版本用代理 TUN 方案。
+上游 v0.6.0 把 `SUPPORTS_ACCOUNT_PROXY` 改成了全平台 `true`，Android 上也有了
+账号代理：打开带代理的账号时，`AccountWebActivity` 用
+`androidx.webkit.ProxyController.setProxyOverride` 给 WebView 挂上该账号的代理，
+关闭账号时清除。但必须如实说明三点限制：
 
-同样，LAN 同步的中转默认地址已移除（原作者的 `sync.yiwei7.qzz.io` 不再默认接入）；跨网同步请自建 `relay-worker/` 或编译时传 `YIWEI_RELAY_URL`。
+1. **不是每 profile 独立代理**：`ProxyController` 的 override 是**应用全局**的，
+   不是按 WebView profile 分的。同时打开两个账号时，后打开的那个代理会覆盖前一个，
+   两个账号走同一个出口；一次只能一个账号的代理生效。
+2. **不支持带账号密码的代理**：Android 规则校验会拒绝含 `@` 的地址
+   （`http://user:pass@host:port` 这种填了也用不上）；只支持
+   `http://` / `https://` / `socks://` / `socks4://` / `socks5://` 的无认证地址；
+   且自动绕过 `localhost` / `127.0.0.1` / `[::1]` / `tauri.localhost`。
+   需要系统 WebView 支持 `PROXY_OVERRIDE` 特性，否则静默走直连。
+3. **代理池的动态轮换与 sing-box 不在 Android 上跑**：代理池列表可以云同步、
+   可以测速、可以按账号哈希分流，但 `singbox_sidecar`（订阅解析成本地节点、
+   动态轮换 IP、TUN）是桌面专属实现，Android 上对应函数是空实现；
+   Rust 侧的 HTTP 请求走 `proxy_bridge` 本地桥接，不经过 sing-box。
+
+同样，LAN 同步的中转默认地址已移除（原作者的 `sync.ldjx7.qzz.io` 不再默认接入）；跨网同步请自建 `relay-worker/` 或编译时传 `YIWEI_RELAY_URL`。
 
 ## 构建（Android）
 
