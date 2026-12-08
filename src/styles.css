@@ -8734,6 +8734,9 @@ body,
   --wx-mob-sub: #7f7f7f;
   --wx-mob-muted: #b2b2b2;
   --wx-mob-accent: #07c160;
+  /* #90 底部导航：浅色底上 #7f7f7f 仅 3.74:1、#07c160 仅 2.23:1，导航用更深的同色系（非激活 6.24:1、激活 5.12:1） */
+  --wx-mob-nav: #5c5c5c;
+  --wx-mob-nav-active: #047857;
   --wx-mob-bubble-user: #95ec69;
   --wx-mob-bubble-user-text: #111111;
   --wx-mob-bubble-ai: #ffffff;
@@ -8795,6 +8798,9 @@ body,
   --wx-mob-sub: #8e8e93;
   --wx-mob-muted: #8e8e93;
   --wx-mob-accent: #07c160;
+  /* 深色底上现值已达标（非激活 5.45:1、激活 7.45:1），保持不变 */
+  --wx-mob-nav: #8e8e93;
+  --wx-mob-nav-active: #07c160;
   --wx-mob-bubble-user: #2b7a4b;
   --wx-mob-bubble-user-text: #e9f9ef;
   --wx-mob-bubble-ai: #262626;
@@ -8950,12 +8956,12 @@ body,
 }
 
 .wx-mobile .mobile-nav-item {
-  color: var(--wx-mob-sub);
+  color: var(--wx-mob-nav);
   font-size: 11px;
 }
 
 .wx-mobile .mobile-nav-item.active {
-  color: var(--wx-mob-accent);
+  color: var(--wx-mob-nav-active);
   font-weight: 600;
 }
 
