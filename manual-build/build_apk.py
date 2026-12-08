@@ -36,6 +36,26 @@ GEN = os.path.join(APP, "src-tauri", "gen", "android")
 PLUGIN = os.path.join(APP, "src-tauri", "plugins", "account-session", "android")
 TAURI_API = "/home/hatch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tauri-2.12.6/mobile/android"
 
+def _cargo_registry_dir(prefix):
+    """Locate a cargo registry package dir (e.g. tauri-plugin-notification-2.8.1)
+    without hardcoding the registry hash or version; highest version wins."""
+    import glob as _glob
+    hits = sorted(_glob.glob(os.path.expanduser(
+        os.path.join("~/.cargo/registry/src/*", prefix + "*"))))
+    if not hits:
+        raise SystemExit(f"cargo registry package not found: {prefix}*")
+    return hits[-1]
+
+# tauri-plugin-notification (added by upstream v0.6.0, registered in
+# src-tauri/src/lib.rs): its Android Kotlin sources + res + manifest live in
+# the cargo registry, not in the fork tree, so the manual build must pull
+# them in explicitly -- otherwise the app dies at startup in
+# WryActivity.getAppClass with ClassNotFoundException
+# (app.tauri.notification.NotificationPlugin), exactly what build15 hit
+# in the container on 2026-12-08.
+NOTIF = os.path.join(_cargo_registry_dir("tauri-plugin-notification-"),
+                     "android")
+
 OUT = os.path.join(MB, "out")
 APP_ID = "me.yiwei.ai"
 VERSION_CODE = 1000
@@ -111,6 +131,12 @@ def merge_manifests():
 
     # plugin manifest (has its own activities + networkSecurityConfig + permissions)
     merge_other(os.path.join(PLUGIN, "src", "main", "AndroidManifest.xml"))
+    # tauri-plugin-notification manifest (v0.6.0): 3 receivers
+    # (TimedNotificationPublisher, NotificationDismissReceiver,
+    # LocalNotificationRestoreReceiver) + RECEIVE_BOOT_COMPLETED /
+    # WAKE_LOCK / POST_NOTIFICATIONS permissions. Without these the plugin
+    # class still loads, but scheduled/restored notifications never fire.
+    merge_other(os.path.join(NOTIF, "src", "main", "AndroidManifest.xml"))
     # AAR manifests
     for d in sorted(os.listdir(os.path.join(MB, "aar"))):
         mp = os.path.join(MB, "aar", d, "AndroidManifest.xml")
@@ -242,6 +268,12 @@ def compile_resources(manifest_path, extra_pkgs):
     assert not any(f.startswith("maam_") for f in os.listdir(xml_dir)), \
         "stale maam_* network config still present"
     res_sources.append(("plugin", plugin_res))
+    # tauri-plugin-notification res (v0.6.0): drawable/ic_transparent.xml.
+    # Its Kotlin code references R.drawable.ic_transparent, so the package
+    # must be in --extra-packages for aapt2 to emit app.tauri.notification/R.java.
+    notif_res = os.path.join(NOTIF, "src", "main", "res")
+    res_sources.append(("notification", notif_res))
+    extra_pkgs = list(extra_pkgs) + ["app.tauri.notification"]
     # AAR res dirs
     for name in sorted(os.listdir(os.path.join(MB, "aar-res"))):
         res_sources.append((name, os.path.join(MB, "aar-res", name)))
@@ -305,6 +337,8 @@ def collect_kt_sources():
         os.path.join(GEN, "app", "src", "main", "java"),
         os.path.join(PLUGIN, "src", "main", "java"),
         os.path.join(TAURI_API, "src", "main", "java"),
+        # tauri-plugin-notification Android sources (v0.6.0, cargo registry)
+        os.path.join(NOTIF, "src", "main", "java"),
     ]:
         for root, _, files in os.walk(base):
             for fn in files:
@@ -463,6 +497,10 @@ REQUIRED_DEX_CLASSES = [
     "Landroidx/startup/R$string;",
     "Landroidx/appcompat/R;",
     "Lme/yiwei/ai/BuildConfig;",
+    # tauri-plugin-notification (v0.6.0): missing its Android classes killed
+    # build15 at startup in WryActivity.getAppClass
+    "Lapp/tauri/notification/NotificationPlugin;",
+    "Lapp/tauri/notification/TauriNotificationManager;",
 ]
 
 def _dex_defined_classes(dex_path):

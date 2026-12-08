@@ -19,6 +19,7 @@ ROOTS = [
     ("androidx.lifecycle", "lifecycle-process", "2.10.0"),
     # account-session plugin module
     ("androidx.core", "core-ktx", "1.15.0"),
+    ("androidx.browser", "browser", "1.8.0"),  # v0.6.0 plugin uses CustomTabs (was missing -> kotlinc unresolved reference)
     ("androidx.webkit", "webkit", "1.18.0"),
     ("com.journeyapps", "zxing-android-embedded", "4.3.0"),
     # tauri-android api module
