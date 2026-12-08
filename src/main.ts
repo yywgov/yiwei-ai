@@ -8896,7 +8896,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
           <button id="open-yiwei-glass-btn" class="me-cell" type="button">
             <span class="me-cell-icon">${ICON_GLASS_BOARD}</span>
             <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("一维玻璃看板")}</span>
+              <span class="me-cell-label">${tHtml("一维玻璃看板")} <span class="me-new-badge">${tHtml("新版")}</span></span>
               <span class="me-cell-sub">${tHtml("总览 · 账号 · 守则 · 保险箱 · 设置（Liquid Glass）")}</span>
             </span>
             <span class="me-cell-arrow">${ICON_CHEVRON_RIGHT}</span>

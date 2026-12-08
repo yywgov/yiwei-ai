@@ -6258,6 +6258,19 @@ body,
   flex-shrink: 0;
 }
 
+/* #6：玻璃岛是 React 新版界面，入口加“新版”标识与旧版看板区分 */
+.me-new-badge {
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  padding: 3px 6px;
+  border-radius: 999px;
+  background: var(--primary);
+  color: #ffffff;
+  vertical-align: 1px;
+  white-space: nowrap;
+}
+
 .mobile-bottom-nav {
   display: flex;
   align-items: stretch;
