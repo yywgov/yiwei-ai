@@ -1,7 +1,8 @@
 /* 一维AI 设计系统 v0.1（无 DESIGN.md 时的落地版）
    主色：景泰蓝 #1C5A8C（与用户一维耳机 / Labubu 景泰蓝同源）
    字体：Noto Sans SC 优先，系统字体兜底；圆角 16–20px；双主题。
-   只覆盖新增的一维看板与通用品牌色，不动原有布局类名，避免回归。 */
+   只覆盖新增的一维品牌层与跨文件兜底，不动原有布局类名，避免回归。
+   #5：旧“一维看板”HTML（renderYiweiDashboard）已删，对应的 .yiwei-dash-* 样式同步删除。 */
 :root {
   --yiwei-primary: #1c5a8c;
   --yiwei-primary-deep: #14486f;
@@ -18,44 +19,92 @@ html[data-theme="dark"] {
 }
 body, #app { font-family: var(--yiwei-font); }
 
-.yiwei-dashboard {
-  margin: 12px 12px 4px;
-  padding: 14px;
-  border-radius: var(--yiwei-radius);
-  background: var(--yiwei-primary-soft);
-  border: 1px solid rgba(28, 90, 140, 0.18);
-  animation: yiwei-fade-in 0.25s ease-out;
+/* #52 placeholder 字号兜底：审计结论——输入框本体 14px（.modal-input /
+   .modal-textarea / .wx-search-input），placeholder 继承 14px，全站无低于
+   12px 的 placeholder；此处强制 placeholder 比输入小 1px（13px），且不低于
+   12px 下限。颜色仍由 styles.css 的 --text-muted 控制（对比度问题见 #90，
+   属 styles.css  lane）。 */
+.modal-input::placeholder,
+.modal-textarea::placeholder,
+.wx-search-input::placeholder {
+  font-size: 13px;
 }
-.yiwei-dash-title { font-size: 17px; font-weight: 700; line-height: 1.3; color: var(--yiwei-primary-deep); margin-bottom: 10px; }
-.yiwei-dash-sub { font-size: 12px; font-weight: 400; opacity: 0.75; }
-.yiwei-dash-cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
-.yiwei-dash-card {
-  background: var(--list-bg, #fff);
-  border-radius: var(--yiwei-radius-sm);
-  padding: 10px 6px;
-  text-align: center;
-  display: flex; flex-direction: column; gap: 2px;
-  box-shadow: none;
-}
-.yiwei-dash-num { font-size: 17px; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--yiwei-primary); }
-.yiwei-dash-label { font-size: 12px; opacity: 0.7; }
-.yiwei-dash-card.danger .yiwei-dash-num { color: #dc2626; }
-.yiwei-dash-card.warn .yiwei-dash-num { color: #d97706; }
-.yiwei-dash-lowest { margin-top: 10px; font-size: 14px; opacity: 0.85; }
-.yiwei-dash-alert {
-  margin-top: 10px; padding: 8px 10px; border-radius: 10px;
-  background: #fffbeb; color: #92400e; font-size: 14px; line-height: 1.5;
-}
-.yiwei-dash-ok { margin-top: 10px; font-size: 14px; color: #15803d; }
-.yiwei-dash-empty { font-size: 14px; opacity: 0.75; }
-html[data-theme="dark"] .yiwei-dash-alert { background: rgba(217, 119, 6, 0.16); color: #fbbf24; }
-html[data-theme="dark"] .yiwei-dash-ok { color: #4ade80; }
 
-@keyframes yiwei-fade-in {
-  from { opacity: 0; transform: translateY(6px); }
-  to { opacity: 1; transform: translateY(0); }
+/* #95：密钥类粘贴框遮掩态（Cookie / token 导入框默认遮掩，点“显示”才明文）。 */
+.masked-secret {
+  -webkit-text-security: disc;
+  text-security: disc;
 }
-@media (prefers-reduced-motion: reduce) {
-  .yiwei-dashboard { animation: none; }
-  .yiwei-dashboard, .yiwei-dashboard * { transition: none !important; animation: none !important; }
+
+/* #84：主题切换 200ms 淡入（配合 main.ts cycleThemeMode 的轻量翻色，
+   不再整页重渲染）。 */
+#app { transition: opacity 200ms ease; }
+html.yiwei-theme-fading #app { opacity: 0.35; }
+
+/* #93：启动应用锁守门遮罩（锁定时盖住全部内容，通过后才进主界面）。 */
+.yiwei-lock-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--stage-bg, #f7f9fc);
+  padding: 20px;
 }
+.yiwei-lock-card {
+  width: 100%;
+  max-width: 340px;
+  text-align: center;
+  background: var(--list-bg, #fff);
+  border: 1px solid var(--border-strong, rgba(15, 23, 42, 0.12));
+  border-radius: var(--yiwei-radius);
+  padding: 28px 20px;
+}
+.yiwei-lock-title { font-size: 18px; font-weight: 700; margin-bottom: 6px; }
+.yiwei-lock-sub { font-size: 13px; opacity: 0.75; line-height: 1.6; margin-bottom: 16px; }
+.yiwei-lock-pin {
+  width: 100%;
+  font-size: 24px;
+  letter-spacing: 10px;
+  text-align: center;
+  padding: 10px 8px;
+  border: 1px solid var(--border-strong, rgba(15, 23, 42, 0.12));
+  border-radius: 12px;
+  background: var(--bg-soft, #fff);
+  color: var(--text-main, #0f172a);
+  outline: none;
+}
+.yiwei-lock-pin:focus { border-color: var(--yiwei-primary); }
+.yiwei-lock-err { color: #dc2626; font-size: 13px; min-height: 20px; margin-top: 10px; }
+.yiwei-lock-actions { display: flex; gap: 8px; justify-content: center; margin-top: 12px; }
+.yiwei-lock-forgot { background: transparent; border: none; cursor: pointer; font-size: 13px; color: var(--text-muted, #64748b); text-decoration: underline; margin-top: 14px; padding: 8px; }
+
+/* #97 口令强度条（4 段） */
+.yiwei-pass-strength { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-muted, #666); margin-top: 6px; }
+.yiwei-pass-segs { display: inline-flex; gap: 3px; }
+.yiwei-pass-seg { width: 18px; height: 4px; border-radius: 2px; background: var(--border-color, #ddd); }
+.yiwei-pass-seg.on { background: #1c5a8c; }
+/* #35 高级项折叠（<details> 原生折叠） */
+.sync-collapse-box { border: 1px solid var(--border-color, #e5e5e5); border-radius: 8px; padding: 8px 10px; margin-top: 8px; }
+.sync-collapse-summary { cursor: pointer; font-weight: 600; }
+.sync-collapse-body { padding-top: 8px; }
+/* #95 Cookie 导入框操作行 */
+.cookie-import-actions { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
+
+/* #60 成员必选/排除下拉框 */
+.role-pref-select { max-width: 200px; }
+/* #62 技能引用统计行 */
+.skill-usage-line { font-size: 12px; color: var(--text-muted, #666); margin-top: 2px; }
+/* #64 模板分类标签 */
+.tpl-cat-tag { font-size: 11px; border: 1px solid var(--border-color, #ddd); border-radius: 4px; padding: 0 4px; margin-left: 6px; opacity: .8; }
+/* #61 协作模式一句话说明 */
+.workflow-mode-hint { font-size: 12px; color: var(--text-muted, #666); padding: 2px 4px 6px; }
+/* #69 外部成员最后调用状态 */
+.role-ext-status { font-size: 12px; color: var(--text-muted, #666); }
+/* #70 异常代理池置顶标红 */
+.pool-tab-bad { color: #c0392b; border-color: #e0a19a; }
+.pool-tab-lat { font-size: 11px; opacity: .75; }
+.pool-tab-lat.bad { color: #c0392b; }
+/* #80 加载更早消息 */
+.group-load-older-row { text-align: center; padding: 6px 0; }

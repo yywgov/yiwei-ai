@@ -88,8 +88,8 @@ export function checkAccountHealth(accounts: AccountRecord[]): YiweiHealth[] {
     if (rem === 0) {
       return { providerId: acc.providerId, uuid: acc.uuid, alias: acc.alias, status: "critical", reason: "额度已用尽", remainingPercent: rem, needsAction: true };
     }
-    if (cookieDays !== null && cookieDays <= 1) {
-      return { providerId: acc.providerId, uuid: acc.uuid, alias: acc.alias, status: "warn", reason: "Cookie 将在 1 天内过期", remainingPercent: rem, needsAction: true };
+    if (cookieDays !== null && cookieDays <= 3) {
+      return { providerId: acc.providerId, uuid: acc.uuid, alias: acc.alias, status: "warn", reason: `Cookie 将在 ${Math.max(cookieDays, 0)} 天内过期`, remainingPercent: rem, needsAction: true };
     }
     if (rem !== null && rem <= 15) {
       return { providerId: acc.providerId, uuid: acc.uuid, alias: acc.alias, status: "warn", reason: "剩余额度偏低（≤15%）", remainingPercent: rem, needsAction: false };
@@ -112,32 +112,6 @@ export function autoApproveCheck(action: string, autoApprove: boolean): { allowe
   return { allowed: false, requiresConfirm: true, reason: `「${action}」不在自动放行白名单内，请人工确认` };
 }
 
-function esc(s: string): string {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-}
-
-/** 额度总览看板 HTML：插在移动端账号列表上方，一眼看清全部账号。 */
-export function renderYiweiDashboard(accounts: AccountRecord[]): string {
-  if (accounts.length === 0) {
-    return `<section class="yiwei-dashboard"><div class="yiwei-dash-title">一维看板</div><div class="yiwei-dash-empty">还没有账号，先添加一个 Muse 或 Hark 账号。</div></section>`;
-  }
-  const o = computeQuotaOverview(accounts);
-  const health = checkAccountHealth(accounts);
-  const needAction = health.filter((h) => h.needsAction);
-  const avg = o.avgRemainingPercent === null ? "—" : `${o.avgRemainingPercent}%`;
-  return `<section class="yiwei-dashboard">
-    <div class="yiwei-dash-title">一维看板 <span class="yiwei-dash-sub">全部账号剩余 / 已用 / 到期一眼看清</span></div>
-    <div class="yiwei-dash-cards">
-      <div class="yiwei-dash-card"><span class="yiwei-dash-num">${o.authedAccounts}/${o.totalAccounts}</span><span class="yiwei-dash-label">已登录</span></div>
-      <div class="yiwei-dash-card"><span class="yiwei-dash-num">${avg}</span><span class="yiwei-dash-label">平均剩余</span></div>
-      <div class="yiwei-dash-card ${o.criticalAccounts > 0 ? "danger" : ""}"><span class="yiwei-dash-num">${o.criticalAccounts}</span><span class="yiwei-dash-label">已用尽</span></div>
-      <div class="yiwei-dash-card ${o.lowAccounts > 0 ? "warn" : ""}"><span class="yiwei-dash-num">${o.lowAccounts}</span><span class="yiwei-dash-label">偏低</span></div>
-    </div>
-    ${o.lowestRemaining ? `<div class="yiwei-dash-lowest">剩余最少：${esc(o.lowestRemaining.alias)}（${esc(o.lowestRemaining.providerId)}）剩 ${o.lowestRemaining.remainingPercent}%</div>` : ""}
-    ${needAction.length > 0 ? `<div class="yiwei-dash-alert">⚠ ${needAction.length} 个账号需要处理：${needAction.map((h) => `${esc(h.alias)}（${esc(h.reason)}）`).join("；")}</div>` : `<div class="yiwei-dash-ok">✓ 全部账号状态正常</div>`}
-  </section>`;
-}
-
 /* ---- 应用锁：WebAuthn（走系统生物识别）+ PIN 兜底 ---- */
 const LOCK_KEY = "yiwei_app_lock";
 export function isAppLockEnabled(): boolean {
@@ -153,4 +127,178 @@ export async function tryWebAuthnUnlock(): Promise<boolean> {
     const ok = await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
     return ok;
   } catch { return false; }
+}
+
+/* ---- #97：备份加密口令参数（代码为准） ---- */
+// 与 src-tauri/src/sync_bundle.rs:30 的 PBKDF2_ITERATIONS 一致：120,000 次
+// （文档称 10 万次是旧数）。UI 文案与注释一律以此常量为准，不要改次数本身。
+export const BACKUP_PBKDF2_ITERATIONS = 120_000;
+
+/** #97：备份/同步口令强度（0–4 档，仅前端提示，不代替后端校验）。 */
+export function scorePassphraseStrength(pass: string): { score: number; label: string; hint: string } {
+  const p = pass ?? "";
+  let score = 0;
+  if (p.length >= 8) score += 1;
+  if (p.length >= 12) score += 1;
+  if (/[a-z]/.test(p) && /[A-Z]/.test(p)) score += 1;
+  if (/\d/.test(p) && /[^A-Za-z0-9]/.test(p)) score += 1;
+  if (p.length > 0 && p.length < 8) score = 0;
+  const labels = ["过弱", "弱", "一般", "较强", "强"];
+  const hints = [
+    "至少 8 位，越长越安全",
+    "建议 12 位以上，并混用大小写字母、数字与符号",
+    "建议再长一点，或加上符号",
+    "不错；12 位以上 + 符号会更稳",
+    "强度足够，仍请勿与其它口令复用",
+  ];
+  return { score, label: labels[score] ?? "过弱", hint: hints[score] ?? "" };
+}
+
+/* ---- #55：每账号 7 天剩余额度历史（每天 1 个采样点，仅存本机） ---- */
+export interface QuotaHistoryPoint { day: string; remaining: number }
+const QUOTA_HISTORY_KEY = "yiwei_quota_history_v1";
+const QUOTA_HISTORY_DAYS = 7;
+
+function quotaHistoryDayKey(now = Date.now()): string {
+  const d = new Date(now);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+function loadQuotaHistory(): Record<string, QuotaHistoryPoint[]> {
+  try {
+    const raw = localStorage.getItem(QUOTA_HISTORY_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, QuotaHistoryPoint[]>;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch { return {}; }
+}
+
+/** 每天最多为每个账号记 1 个剩余额度采样点；旧点只留最近 7 天。 */
+export function recordQuotaSnapshot(accounts: AccountRecord[]): void {
+  try {
+    const day = quotaHistoryDayKey();
+    const all = loadQuotaHistory();
+    let changed = false;
+    for (const acc of accounts) {
+      const rem = accountRemaining(acc);
+      if (rem === null) continue;
+      const rounded = Math.round(rem * 10) / 10;
+      const pts = (all[acc.uuid] ?? []).filter((p) => p.day !== day);
+      const prev = (all[acc.uuid] ?? []).find((p) => p.day === day);
+      // 当日已有相同采样点时不写盘，避免每次快照推送都写 localStorage。
+      if (prev && prev.remaining === rounded && pts.length === (all[acc.uuid] ?? []).length - 1) continue;
+      pts.push({ day, remaining: rounded });
+      all[acc.uuid] = pts.slice(-QUOTA_HISTORY_DAYS);
+      changed = true;
+    }
+    if (changed) localStorage.setItem(QUOTA_HISTORY_KEY, JSON.stringify(all));
+  } catch { /* 忽略：历史记不住不影响使用 */ }
+}
+
+export function getQuotaHistory(uuid: string): QuotaHistoryPoint[] {
+  return loadQuotaHistory()[uuid] ?? [];
+}
+
+/** 按最近采样点做线性拟合，估算剩余额度归零天数；点不足 2 个或不下降时返回 null。 */
+export function estimateDepletionDays(uuid: string): number | null {
+  const pts = getQuotaHistory(uuid);
+  if (pts.length < 2) return null;
+  const n = pts.length;
+  let sx = 0, sy = 0, sxx = 0, sxy = 0;
+  pts.forEach((p, i) => { sx += i; sy += p.remaining; sxx += i * i; sxy += i * p.remaining; });
+  const denom = n * sxx - sx * sx;
+  if (denom === 0) return null;
+  const slope = (n * sxy - sx * sy) / denom;
+  if (!(slope < -0.05)) return null;
+  const last = pts[n - 1].remaining;
+  const days = Math.ceil(last / -slope);
+  return days > 0 && days <= 3650 ? days : null;
+}
+
+/* ---- #93/#99：应用锁 PIN（6 位以上）+ 失败锁定 ---- */
+// PIN 只存 SHA-256 摘要（带固定盐），不存明文；无 crypto.subtle 时退化为 djb2
+// 摘要（仅作本机守门混淆，非系统级锁，见文件头注释）。
+export const APP_LOCK_PIN_MIN_LENGTH = 6;
+export const APP_LOCK_MAX_FAILURES = 5;
+export const APP_LOCK_LOCK_SECONDS = 30;
+const APP_LOCK_PIN_KEY = "yiwei_app_lock_pin_v1";
+const APP_LOCK_FAIL_KEY = "yiwei_app_lock_fail_v1";
+
+export function isAppLockPinSet(): boolean {
+  try { return Boolean(localStorage.getItem(APP_LOCK_PIN_KEY)); } catch { return false; }
+}
+
+async function hashAppLockPin(pin: string): Promise<string> {
+  const salted = `yiwei-app-lock-v1:${pin}`;
+  try {
+    if (window.crypto?.subtle) {
+      const buf = await window.crypto.subtle.digest("SHA-256", new TextEncoder().encode(salted));
+      return `sha256:${[...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+    }
+  } catch { /* fall through */ }
+  let h1 = 5381, h2 = 5381;
+  for (let i = 0; i < salted.length; i += 1) {
+    h1 = ((h1 * 33) ^ salted.charCodeAt(i)) >>> 0;
+    h2 = ((h2 * 33) ^ salted.charCodeAt(salted.length - 1 - i)) >>> 0;
+  }
+  return `djb2:${h1.toString(16)}:${h2.toString(16)}`;
+}
+
+export async function setAppLockPin(pin: string): Promise<void> {
+  const trimmed = (pin ?? "").trim();
+  if (trimmed.length < APP_LOCK_PIN_MIN_LENGTH) throw new Error("PIN 至少 6 位");
+  if (!/^\d+$/.test(trimmed)) throw new Error("PIN 只能是数字");
+  localStorage.setItem(APP_LOCK_PIN_KEY, await hashAppLockPin(trimmed));
+  resetAppLockFailures();
+}
+
+export async function verifyAppLockPin(pin: string): Promise<boolean> {
+  try {
+    const stored = localStorage.getItem(APP_LOCK_PIN_KEY);
+    if (!stored) return false;
+    return (await hashAppLockPin((pin ?? "").trim())) === stored;
+  } catch { return false; }
+}
+
+export interface AppLockFailureState { count: number; lockedUntilMs: number }
+
+export function appLockFailureState(): AppLockFailureState {
+  try {
+    const raw = localStorage.getItem(APP_LOCK_FAIL_KEY);
+    if (!raw) return { count: 0, lockedUntilMs: 0 };
+    const parsed = JSON.parse(raw) as Partial<AppLockFailureState>;
+    return {
+      count: typeof parsed.count === "number" ? parsed.count : 0,
+      lockedUntilMs: typeof parsed.lockedUntilMs === "number" ? parsed.lockedUntilMs : 0,
+    };
+  } catch { return { count: 0, lockedUntilMs: 0 }; }
+}
+
+export function appLockRemainingLockSeconds(now = Date.now()): number {
+  const st = appLockFailureState();
+  return st.lockedUntilMs > now ? Math.ceil((st.lockedUntilMs - now) / 1000) : 0;
+}
+
+/** 记一次失败；连错 5 次锁定 30 秒。返回更新后的状态。 */
+export function recordAppLockFailure(now = Date.now()): AppLockFailureState {
+  const st = appLockFailureState();
+  const next: AppLockFailureState = { count: st.count + 1, lockedUntilMs: st.lockedUntilMs };
+  if (next.count >= APP_LOCK_MAX_FAILURES) {
+    next.lockedUntilMs = now + APP_LOCK_LOCK_SECONDS * 1000;
+    next.count = 0;
+  }
+  try { localStorage.setItem(APP_LOCK_FAIL_KEY, JSON.stringify(next)); } catch { /* ignore */ }
+  return next;
+}
+
+export function resetAppLockFailures(): void {
+  try { localStorage.removeItem(APP_LOCK_FAIL_KEY); } catch { /* ignore */ }
+}
+
+/** 清除已设 PIN（供“忘记 PIN”恢复用：应用锁只是本机守门，不是加密；
+ * 清除后调用方应同时把应用锁开关关掉，数据本身不受影响）。 */
+export function clearAppLockPin(): void {
+  try { localStorage.removeItem(APP_LOCK_PIN_KEY); } catch { /* ignore */ }
+  resetAppLockFailures();
 }

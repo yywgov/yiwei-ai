@@ -2,6 +2,26 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml } from "./i18n";
+import {
+  APP_LOCK_MAX_FAILURES,
+  APP_LOCK_PIN_MIN_LENGTH,
+  appLockRemainingLockSeconds,
+  accountRemaining,
+  BACKUP_PBKDF2_ITERATIONS,
+  checkAccountHealth,
+  clearAppLockPin,
+  estimateDepletionDays,
+  getQuotaHistory,
+  isAppLockEnabled,
+  isAppLockPinSet,
+  recordAppLockFailure,
+  recordQuotaSnapshot,
+  resetAppLockFailures,
+  scorePassphraseStrength,
+  setAppLockEnabled,
+  setAppLockPin,
+  verifyAppLockPin,
+} from "./yiwei";
 
 function localizeProviderName(prov: Pick<ProviderInfo, "name"> | null | undefined): string {
   const raw = prov?.name ?? "";
@@ -208,6 +228,7 @@ type SettingsTab = "general" | "automation" | "notifications" | "integrations" |
 
 type ModalMode =
   | { kind: "none" }
+  | { kind: "about" }
   | ({ kind: "add"; providerId: ProviderId } & AccountDraft)
   | ({ kind: "rename"; account: AccountRecord } & AccountDraft)
   | { kind: "remove"; account: AccountRecord }
@@ -493,6 +514,9 @@ async function renderPdfPagesFromBytes(
   const inflight = pdfPreviewLoadingPromises.get(cacheKey);
   if (inflight) return inflight;
 
+  // #77：PDF 先渲染前 6 页即返回，剩余页在后台分批续渲；pages 数组原地追加，
+  // 预览弹窗仍打开时逐批重渲染（不阻塞首屏；最多 30 页）。
+  const FIRST_BATCH_PAGES = 6;
   const taskPromise = (async () => {
     const [pdfjs, workerMod] = await Promise.all([
       import("pdfjs-dist"),
@@ -504,11 +528,17 @@ async function renderPdfPagesFromBytes(
     }
     const loadingTask = pdfjs.getDocument({ data: bytes });
     const pages: string[] = [];
+    const maybeRefreshPreview = () => {
+      if (modal?.kind === "media-preview" && (modal.localPath === cacheKey || modal.url === cacheKey)) {
+        modal.pdfPages = [...pages];
+        render();
+      }
+    };
     try {
       const pdf = await loadingTask.promise;
       const pageCount = pdf.numPages;
       const limit = Math.min(pageCount, 30);
-      for (let pageNum = 1; pageNum <= limit; pageNum += 1) {
+      const renderOnePage = async (pageNum: number): Promise<void> => {
         const page = await pdf.getPage(pageNum);
         try {
           const baseVp = page.getViewport({ scale: 1 });
@@ -530,17 +560,36 @@ async function renderPdfPagesFromBytes(
         } finally {
           page.cleanup();
         }
+      };
+      const firstBatch = Math.min(limit, FIRST_BATCH_PAGES);
+      for (let pageNum = 1; pageNum <= firstBatch; pageNum += 1) {
+        await renderOnePage(pageNum);
       }
       const result = { pageCount, pages };
       setPdfPreviewCached(cacheKey, result);
+      // 后台续渲剩余页（不阻塞返回），失败只保留已渲染的部分。
+      void (async () => {
+        try {
+          for (let pageNum = firstBatch + 1; pageNum <= limit; pageNum += 1) {
+            await renderOnePage(pageNum);
+            if ((pageNum - firstBatch) % FIRST_BATCH_PAGES === 0 || pageNum === limit) {
+              maybeRefreshPreview();
+            }
+            await new Promise((r) => setTimeout(r, 0));
+          }
+        } catch {
+          // 保留已渲染的部分页
+        } finally {
+          await loadingTask.destroy().catch(() => {});
+        }
+      })();
       return result;
     } catch (err) {
       for (const p of pages) {
         if (p.startsWith("blob:")) URL.revokeObjectURL(p);
       }
-      throw err;
-    } finally {
       await loadingTask.destroy().catch(() => {});
+      throw err;
     }
   })().finally(() => {
     pdfPreviewLoadingPromises.delete(cacheKey);
@@ -779,8 +828,8 @@ function renderMessageMediaHtml(
 
       if (m.kind === "image") {
         const imgTag = m.localPath
-          ? `<img class="group-media-img" ${imgSrc ? `src="${escapeHtml(imgSrc)}"` : ""} data-cache-file="${safeCache}" data-dim-key="${escapeHtml(dimKey)}"${dimAttrs} alt="${escapeHtml(m.name || t("生成图片"))}" />`
-          : `<img class="group-media-img" src="${safeUrl}" data-dim-key="${escapeHtml(dimKey)}"${dimAttrs} alt="${escapeHtml(m.name || t("生成图片"))}" />`;
+          ? `<img class="group-media-img" loading="lazy" ${imgSrc ? `src="${escapeHtml(imgSrc)}"` : ""} data-cache-file="${safeCache}" data-dim-key="${escapeHtml(dimKey)}"${dimAttrs} alt="${escapeHtml(m.name || t("生成图片"))}" />`
+          : `<img class="group-media-img" loading="lazy" src="${safeUrl}" data-dim-key="${escapeHtml(dimKey)}"${dimAttrs} alt="${escapeHtml(m.name || t("生成图片"))}" />`;
         return `
           <div class="group-media-thumb-wrap">
             <button
@@ -1248,6 +1297,7 @@ const ICON_WIN_MIN = `<svg aria-hidden="true" width="10" height="10" viewBox="0 
 const ICON_WIN_MAX = `<svg aria-hidden="true" width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2.5" y="2.5" width="7" height="7" rx="0.8"/></svg>`;
 const ICON_WIN_CLOSE = `<svg aria-hidden="true" width="10" height="10" viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><line x1="2.5" y1="2.5" x2="9.5" y2="9.5"/><line x1="9.5" y1="2.5" x2="2.5" y2="9.5"/></svg>`;
 const ICON_DASHBOARD = `<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>`;
+const ICON_ABOUT = `<svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>`;
 const ICON_TEMPLATE = `<svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>`;
 const ICON_HISTORY = `<svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>`;
 const ICON_NOTEBOOK = `<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><line x1="8" y1="7" x2="16" y2="7"/><line x1="8" y1="11" x2="16" y2="11"/></svg>`;
@@ -1434,7 +1484,7 @@ function collectDashboardAlertItems(state: ManagerSnapshot): Array<{
         acc,
         providerName: localizeProviderShortName(prov),
         issueType: "error",
-        issueText: tBackend(pageError),
+        issueText: friendlyBackendError(pageError),
         replacement: findBestAvailableAccount(state, acc.providerId, acc.uuid),
       });
     } else if (presence.state === "limited") {
@@ -1518,16 +1568,43 @@ function cycleThemeMode(): void {
     // ignore storage errors
   }
   applyTheme();
-  rerenderPreservingScroll();
+  // #84：CSS 变量已足够翻色，不再整页重渲染；只做 200ms 淡入 + 就地同步主题相关节点。
+  document.documentElement.classList.add("yiwei-theme-fading");
+  window.setTimeout(
+    () => document.documentElement.classList.remove("yiwei-theme-fading"),
+    200
+  );
+  syncThemeDomInPlace();
+}
+
+/** #84：主题切换后就地更新主题按钮（图标/文案），不重建整页。 */
+function syncThemeDomInPlace(): void {
+  const toggle = document.querySelector<HTMLButtonElement>("#theme-toggle-btn");
+  if (toggle) {
+    if (toggle.classList.contains("wx-rail-util-btn")) {
+      toggle.title = t("外观主题：{0}（点击切换）", themeLabel(themeMode));
+      const icon = toggle.querySelector("span");
+      // 桌面左栏按钮结构：图标 SVG + 文字 span；只换图标节点与文字。
+      const svg = toggle.querySelector("svg");
+      if (svg) svg.outerHTML = themeIcon(themeMode);
+      if (icon) icon.textContent = themeLabel(themeMode);
+    } else {
+      const icon = toggle.querySelector(".me-cell-icon");
+      if (icon) icon.innerHTML = themeIcon(themeMode);
+      const val = toggle.querySelector(".me-cell-val");
+      if (val) val.textContent = themeLabel(themeMode);
+    }
+  }
+  const settingsThemeBtn = document.querySelector<HTMLElement>("#modal-theme-cycle-btn");
+  if (settingsThemeBtn) settingsThemeBtn.textContent = themeLabel(themeMode);
 }
 
 applyTheme();
 systemDarkQuery.addEventListener("change", () => {
   if (themeMode === "system") {
     applyTheme();
-    if (snapshot) {
-      rerenderPreservingScroll();
-    }
+    // #84：跟随系统深浅色变化时同样只淡入 + 就地同步，不整页重渲染。
+    if (snapshot) syncThemeDomInPlace();
   }
 });
 
@@ -1795,6 +1872,42 @@ function getDesktopLeftPaneWidth(): number {
   return getEffectiveRailWidth() + getEffectiveListWidth();
 }
 
+/** #67：当前版本号（与 package.json / src-tauri/tauri.conf.json 的 version 同步，提版本见打磨流程）。 */
+const APP_VERSION = "0.1.0";
+
+/** #92：是否跟随系统字体大小（默认开；关掉则只用 App 内滑杆）。 */
+const FOLLOW_SYSTEM_FONT_KEY = "yiwei_follow_system_font_v1";
+function isFollowSystemFontEnabled(): boolean {
+  try { return localStorage.getItem(FOLLOW_SYSTEM_FONT_KEY) !== "0"; } catch { return true; }
+}
+function setFollowSystemFontEnabled(on: boolean): void {
+  try { localStorage.setItem(FOLLOW_SYSTEM_FONT_KEY, on ? "1" : "0"); } catch { /* ignore */ }
+}
+let cachedSystemFontScale: number | null = null;
+/**
+ * #92：探测 Android 系统字体缩放。WebView 里 `font-size: medium` 的计算值会跟随
+ * 系统字体大小（默认 16px；系统调大字体时变大），以此推算缩放比；桌面端恒为 1。
+ * 只是尽力探测：拿不到时返回 1，不影响使用。
+ */
+function detectSystemFontScale(): number {
+  try {
+    const el = document.createElement("div");
+    el.style.cssText = "position:absolute;visibility:hidden;font-size:medium;line-height:1;";
+    document.body.appendChild(el);
+    const px = parseFloat(getComputedStyle(el).fontSize);
+    el.remove();
+    if (Number.isFinite(px) && px > 0) return Math.max(0.75, Math.min(2, px / 16));
+  } catch { /* ignore */ }
+  return 1;
+}
+/** #47/#92：生效缩放 = 系统字体缩放 × App 内滑杆微调；滑杆本身只存微调值。 */
+function effectiveUiZoomPercent(savedPercent: number): number {
+  const base = clampUiZoomPercent(savedPercent);
+  if (!isFollowSystemFontEnabled()) return base;
+  if (cachedSystemFontScale === null) cachedSystemFontScale = detectSystemFontScale();
+  return Math.max(UI_ZOOM_MIN, Math.min(200, Math.round(base * cachedSystemFontScale)));
+}
+
 const UI_ZOOM_MIN = 70;
 const UI_ZOOM_MAX = 150;
 const UI_ZOOM_STEP = 5;
@@ -1808,8 +1921,9 @@ function clampUiZoomPercent(v?: number | null): number {
 
 function syncAndroidDocumentZoom(zoomPercent: number): void {
   if (snapshot?.platform !== "android") return;
-  const clamped = clampUiZoomPercent(zoomPercent);
-  document.documentElement.style.zoom = clamped === 100 ? "" : String(clamped / 100);
+  // #92：以系统字体缩放为底、App 内滑杆为微调；后端 set_ui_zoom 仍只存滑杆值，不漂移。
+  const effective = effectiveUiZoomPercent(zoomPercent);
+  document.documentElement.style.zoom = effective === 100 ? "" : String(effective / 100);
 }
 
 function scheduleDesktopLayoutSyncAfterZoom(): void {
@@ -3149,7 +3263,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
             <div class="wx-chat-top">
               <span class="wx-chat-name">${escapeHtml(g.name)}</span>
               <span class="wx-brand-tag group">${tHtml("群({0})", g.members.length)}</span>
-              <span class="wx-chat-time">${escapeHtml(formatShortTime(lastTs))}</span>
+              <span class="wx-chat-time" title="${escapeHtml(formatLocalDateTime(lastTs))}">${escapeHtml(formatShortTime(lastTs))}</span>
             </div>
             <div class="wx-chat-sub">
               <span class="wx-chat-preview">${escapeHtml(rawPreview)}</span>
@@ -3189,7 +3303,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     const isAlertSub = presence.state === "offline" || presence.state === "limited";
     let preview = lightweight ? t("⚡ 轻量原生对话") : t("网页隔离会话");
     if (presence.state === "offline") {
-      preview = pageError ? tBackend(pageError) : t("登录态失效，请重登");
+      preview = pageError ? friendlyBackendError(pageError) : t("登录态失效，请重登");
     } else if (presence.state === "limited" && !lastDirect) {
       preview = t("已限额{0}", presence.resetText ? ` · ${presence.resetText}` : "");
     } else if (lastDirect) {
@@ -3225,7 +3339,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
             <div class="wx-chat-top">
               <span class="wx-chat-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
               <span class="wx-brand-tag ${lightweight ? "proto" : "web"}">${escapeHtml(localizeProviderShortName(prov))}${lightweight ? t(" ⚡协议") : t(" · 网页")}</span>
-              ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
+              ${timeText && lastDirect ? `<span class="wx-chat-time" title="${escapeHtml(formatLocalDateTime(lastDirect.createdAtMs))}">${escapeHtml(timeText)}</span>` : ""}
             </div>
             <div class="wx-chat-sub">
               <span class="wx-chat-preview ${presence.state === "limited" ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(preview)}</span>
@@ -3283,7 +3397,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
             <div class="wx-chat-top">
               <span class="wx-chat-name">${escapeHtml(ext.name)}</span>
               <span class="wx-brand-tag ext">${ext.kind === "openai_api" ? "API" : "CLI"}</span>
-              ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
+              ${timeText && lastDirect ? `<span class="wx-chat-time" title="${escapeHtml(formatLocalDateTime(lastDirect.createdAtMs))}">${escapeHtml(timeText)}</span>` : ""}
             </div>
             <div class="wx-chat-sub">
               <span class="wx-chat-preview">${escapeHtml(preview)}</span>
@@ -3321,7 +3435,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
                   <div class="wx-search-hit-top">
                     <span class="wx-search-hit-name">${escapeHtml(h.title)}</span>
                     <span class="wx-brand-tag">${escapeHtml(h.badge)}</span>
-                    <span class="wx-chat-time">${escapeHtml(formatShortTime(h.createdAtMs))}</span>
+                    <span class="wx-chat-time" title="${escapeHtml(formatLocalDateTime(h.createdAtMs))}">${escapeHtml(formatShortTime(h.createdAtMs))}</span>
                   </div>
                   <div class="wx-search-hit-snippet">${escapeHtml(h.snippet)}</div>
                 </button>
@@ -3424,7 +3538,7 @@ function renderDesktopContactsTab(
                                 : "";
                             const statusSub =
                               presence.state === "offline"
-                                ? (pageError ? tBackend(pageError) : t("需重登"))
+                                ? (pageError ? friendlyBackendError(pageError) : t("需重登"))
                                 : !sidebarQuota
                                   ? presence.state === "limited"
                                     ? t("已限额{0}", presence.resetText ? ` · ${presence.resetText}` : "")
@@ -4174,7 +4288,12 @@ function isAccountGroupEligible(state: ManagerSnapshot, acc: AccountRecord): boo
 function formatShortTime(ms: number): string {
   const d = new Date(ms);
   const pad = (n: number) => String(n).padStart(2, "0");
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const timeStr = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  // #50：列表时间统一——24 小时内 HH:mm，今天以前 M-d（同年）/ Y-M-d（跨年）；
+  // 完整时间见 title（formatLocalDateTime）。聊天内分隔线仍用 formatChatDividerTime。
+  if (Date.now() - ms < 24 * 3600 * 1000) return timeStr;
+  if (d.getFullYear() === new Date().getFullYear()) return `${d.getMonth() + 1}-${d.getDate()}`;
+  return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
 }
 
 function formatChatDividerTime(ms: number): string {
@@ -5415,7 +5534,7 @@ function renderUpdateModal(): string {
     bodyHtml += `<div class="update-outcome-box">${escapeHtml(tBackend(updateState.outcomeMessage))}</div>`;
   }
   if (updateState.error) {
-    bodyHtml += `<div class="update-error-box">${escapeHtml(tBackend(updateState.error))}</div>`;
+    bodyHtml += `<div class="update-error-box">${escapeHtml(friendlyBackendError(updateState.error))}</div>`;
   }
 
   const canInstall = hasUpdate && Boolean(res?.downloadUrl);
@@ -5506,6 +5625,16 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         modal.fileExportBusy ||
         modal.fileImportBusy
     );
+    const syncingNow = Boolean(
+      modal.lanShareBusy ||
+        modal.lanPullBusy ||
+        modal.lanScanBusy ||
+        modal.webdavTestBusy ||
+        modal.webdavPushBusy ||
+        modal.webdavPullBusy ||
+        modal.selfHostedPullEventsBusy ||
+        modal.selfHostedAuthBusy
+    );
     const shareInfo = modal.lanShareInfo;
     const isRelayActive = shareInfo?.mode === "relay";
     const exportRes = modal.fileExportResult;
@@ -5567,6 +5696,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               modal.relayEnabled
                 ? `
               <div class="sync-privacy-note">${tHtml("不收集任何用户数据：每次同步均在本地随机生成一次性 256-bit 密钥进行 AES-256-GCM 端到端加密，密钥仅包含在二维码/同步串中，绝不上传服务端；服务端仅临时暂存纯密文，无法解密，3 分钟或拉取完成后立即销毁。")}</div>
+              <div class="modal-hint">${tHtml("中继只转发加密数据，看不到你的账号与内容。官方中继与自建中继切换：在上方填入自建 Cloudflare Worker 地址即走自建中继，使用官网地址即走官方中继。")}</div>
               <div class="sync-inline-row">
                 <input id="sync-relay-url" class="modal-input" maxlength="260" placeholder="${tHtml("官网或自建 Cloudflare Worker 地址（https://...）")}" value="${escapeHtml(modal.relayUrlDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
                 <button id="sync-lan-start-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.lanShareBusy ? t("上传密文中...") : isRelayActive ? t("重新生成") : t("生成随机加密中转码")}</button>
@@ -5777,6 +5907,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               return `
           <div class="sync-section">
             <div class="sync-section-title">${tHtml("WebDAV 私有云配置")}</div>
+            <div class="modal-hint">${tHtml("第 1 步：填必填项（地址 / 用户名 / 应用密码）→ 第 2 步：点「测试连接」→ 第 3 步（可选）：展开高级项填同步文件名、开定时自动同步。")}</div>
             <div class="modal-hint">${tHtml("支持坚果云、Nextcloud、AList / OpenList、NAS 等标准 WebDAV，所有数据均在本机 AES-256-GCM 端到端加密后上传。")}</div>
             ${providerTabsHtml}
             <input id="sync-webdav-url" class="modal-input" maxlength="512" placeholder="${tHtml("WebDAV 地址（如 https://dav.jianguoyun.com/dav/diehao/）")}" value="${escapeHtml(modal.webdavUrlDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
@@ -5793,11 +5924,15 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="sync-section">
             <div class="sync-section-title">${tHtml("端到端加密上传与合并")}</div>
             <input id="sync-webdav-sync-pass" class="modal-input" type="password" maxlength="128" placeholder="${tHtml("设置/输入端到端加密口令（至少 4 位，两端需一致）")}" value="${escapeHtml(modal.webdavSyncPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
+            ${renderPassphraseStrengthHtml(modal.webdavSyncPassDraft, "sync-webdav-sync-pass-strength")}
             <div class="sync-ops-row">
               <button id="sync-webdav-push-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavPushBusy ? t("加密上传中...") : t("加密上传到云端")}</button>
               <button id="sync-webdav-pull-btn" class="btn" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavPullBusy ? t("拉取解密中...") : t("从云端拉取并合并")}</button>
             </div>
           </div>
+          <details class="sync-section sync-collapse-box">
+            <summary class="sync-collapse-summary">${tHtml("高级项：WebDAV 定时自动同步（可选）")}</summary>
+            <div class="sync-collapse-body">
           <div class="sync-section webdav-auto-box">
             <div class="sync-section-title">${tHtml("WebDAV 定时自动同步")}</div>
             <label class="sync-relay-toggle">
@@ -5841,17 +5976,21 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 : ""
             }
           </div>
+            </div>
+          </details>
           ${qrDetailsHtml(tHtml("跨设备一键绑定（二维码 / 配置串）"), true)}
         `;
             })()
           : `
           <div class="sync-section">
             <div class="sync-section-title">${tHtml("导出加密备份（.yiwei）")}</div>
-            <div class="modal-hint">${tHtml("AES-256-GCM 端到端加密包含所有账号、时区、群聊与 Cookie 登录态（代理配置按上方开关决定）。")}</div>
+            <div class="modal-hint">${tHtml("AES-256-GCM 端到端加密包含所有账号、时区、群聊与 Cookie 登录态（代理配置按上方开关决定）；口令经 PBKDF2 {0} 次派生，弱口令导出时会二次确认。", BACKUP_PBKDF2_ITERATIONS.toLocaleString("en-US"))}</div>
             <div class="sync-inline-row">
               <input id="sync-file-export-pass" class="modal-input" type="password" maxlength="128" placeholder="${tHtml("设置加密口令（至少 4 位）")}" value="${escapeHtml(modal.fileExportPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
               <button id="sync-file-export-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.fileExportBusy ? t("导出中...") : t("导出备份")}</button>
             </div>
+            ${renderPassphraseStrengthHtml(modal.fileExportPassDraft, "sync-file-export-pass-strength")}
+            ${renderLastBackupHtml()}
             ${
               exportRes
                 ? `
@@ -5890,6 +6029,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <span>${tHtml("同步 / 导出时包含账号代理与代理池配置（默认关闭，跨设备建议关闭）")}</span>
           </label>
           ${syncAccountPickerHtml}
+          ${syncingNow ? `<div class="modal-hint" role="status">${tHtml("正在同步…（已选 {0} 个账号）", selectedSyncAccounts)}${state.settings.webdav?.lastSyncAtMs ? ` · ${tHtml("上次成功同步：{0}", escapeHtml(formatLocalDateTime(state.settings.webdav.lastSyncAtMs)))}` : ""}</div>` : ""}
           ${tabBody}
           ${
             summary
@@ -5897,7 +6037,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               : ""
           }
           ${modal.copyHint ? `<div class="modal-hint">${escapeHtml(tBackend(modal.copyHint))}</div>` : ""}
-          ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(modal.error))}</div>` : ""}
+          ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(friendlyBackendError(modal.error))}</div>` : ""}
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button" ${busyAny ? "disabled" : ""}>${tHtml("关闭")}</button>
           </div>
@@ -5958,6 +6098,19 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       : "general";
 
     const generalTabHtml = `
+      <div class="setting-field">
+        <div class="setting-field-head">
+          <span class="modal-desc">${tHtml("外观")}</span>
+        </div>
+        <label class="setting-row" for="modal-theme-cycle-btn">
+          <span class="setting-label">${tHtml("外观主题")}</span>
+          <button id="modal-theme-cycle-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${escapeHtml(themeLabel(themeMode))}</button>
+        </label>
+        <label class="setting-row" for="modal-follow-system-font-checkbox">
+          <span class="setting-label">${tHtml("跟随系统字体大小")}</span>
+          <input id="modal-follow-system-font-checkbox" class="setting-checkbox" type="checkbox" ${isFollowSystemFontEnabled() ? "checked" : ""} ${saving ? "disabled" : ""} />
+        </label>
+      </div>
       <label class="setting-row" for="modal-language-select">
         <span class="setting-label">${tHtml("界面语言")}</span>
         <select id="modal-language-select" class="modal-input setting-select">
@@ -5965,28 +6118,33 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <option value="en" lang="en" ${getLanguage() === "en" ? "selected" : ""}>English</option>
         </select>
       </label>
-      <div class="notify-sound-panel">
-        <div class="notify-sound-row">
-          <span class="notify-sound-label">${tHtml("字体与界面缩放")}</span>
-          <div class="notify-sound-controls">
-            <input id="modal-ui-zoom-slider" class="notify-volume-slider" type="range" min="${UI_ZOOM_MIN}" max="${UI_ZOOM_MAX}" step="${UI_ZOOM_STEP}" value="${escapeHtml(String(modal.uiZoomPercent))}" ${saving ? "disabled" : ""} />
-            <span id="modal-ui-zoom-pct" class="notify-volume-pct">${escapeHtml(String(modal.uiZoomPercent))}%</span>
-            <button id="modal-ui-zoom-reset-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("重置")}</button>
-          </div>
+      <div class="setting-field">
+        <div class="setting-field-head">
+          <span class="modal-desc">${tHtml("文字大小")}</span>
         </div>
-        <div class="notify-sound-row">
-          <span class="notify-sound-label">${tHtml("常用档位")}</span>
-          <div class="notify-sound-presets">
-            ${(() => {
-              const currentZoom = modal.uiZoomPercent;
-              return UI_ZOOM_PRESETS.map((pct) => {
-                const active = currentZoom === pct;
-                return `<button class="notify-preset-btn${active ? " active" : ""}" type="button" data-ui-zoom-preset="${pct}" ${saving ? "disabled" : ""}>${pct}%</button>`;
-              }).join("");
-            })()}
+        <div class="notify-sound-panel">
+          <div class="notify-sound-row">
+            <span class="notify-sound-label">${tHtml("文字大小微调")}</span>
+            <div class="notify-sound-controls">
+              <input id="modal-ui-zoom-slider" class="notify-volume-slider" type="range" min="${UI_ZOOM_MIN}" max="${UI_ZOOM_MAX}" step="${UI_ZOOM_STEP}" value="${escapeHtml(String(modal.uiZoomPercent))}" ${saving ? "disabled" : ""} />
+              <span id="modal-ui-zoom-pct" class="notify-volume-pct">${escapeHtml(String(modal.uiZoomPercent))}%</span>
+              <button id="modal-ui-zoom-reset-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("重置")}</button>
+            </div>
           </div>
+          <div class="notify-sound-row">
+            <span class="notify-sound-label">${tHtml("常用档位")}</span>
+            <div class="notify-sound-presets">
+              ${(() => {
+                const currentZoom = modal.uiZoomPercent;
+                return UI_ZOOM_PRESETS.map((pct) => {
+                  const active = currentZoom === pct;
+                  return `<button class="notify-preset-btn${active ? " active" : ""}" type="button" data-ui-zoom-preset="${pct}" ${saving ? "disabled" : ""}>${pct}%</button>`;
+                }).join("");
+              })()}
+            </div>
+          </div>
+          <div class="modal-hint">${isMobile ? tHtml("在系统字体大小的基础上微调；关闭「跟随系统字体大小」后只按此处比例显示。") : tHtml("桌面端也支持 Cmd/Ctrl + +/-/0 快捷缩放，右侧网页支持 Ctrl + 滚轮微调。")}</div>
         </div>
-        <div class="modal-hint">${isMobile ? tHtml("调整应用内字体与界面显示比例。") : tHtml("同步调整界面与内置网页字号，桌面端也支持 Cmd/Ctrl + +/-/0 快捷缩放，右侧网页支持 Ctrl + 滚轮微调。")}</div>
       </div>
       ${!isMobile ? `
       <label class="setting-row" for="modal-tray-checkbox">
@@ -6171,6 +6329,25 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <span class="setting-label">${tHtml("仅窗口后台或非当前会话时提醒")}</span>
           <input id="modal-notify-background-only-checkbox" class="setting-checkbox" type="checkbox" ${modal.notifyOnlyWhenBackground ? "checked" : ""} ${saving ? "disabled" : ""} />
         </label>
+        <div class="setting-field-head">
+          <span class="modal-desc">${tHtml("按事件细分（本机偏好）")}</span>
+        </div>
+        ${(() => {
+          const prefs = loadNotifyPrefs();
+          return `
+        <label class="setting-row" for="modal-notify-login-checkbox">
+          <span class="setting-label">${tHtml("登录失效提醒")}</span>
+          <input id="modal-notify-login-checkbox" class="setting-checkbox" type="checkbox" ${prefs.loginFailure ? "checked" : ""} ${saving ? "disabled" : ""} />
+        </label>
+        <label class="setting-row" for="modal-notify-quota-checkbox">
+          <span class="setting-label">${tHtml("额度用尽 / Cookie 将过期提醒")}</span>
+          <input id="modal-notify-quota-checkbox" class="setting-checkbox" type="checkbox" ${prefs.quotaExhausted ? "checked" : ""} ${saving ? "disabled" : ""} />
+        </label>
+        <label class="setting-row" for="modal-notify-sync-checkbox">
+          <span class="setting-label">${tHtml("同步完成提醒")}</span>
+          <input id="modal-notify-sync-checkbox" class="setting-checkbox" type="checkbox" ${prefs.syncDone ? "checked" : ""} ${saving ? "disabled" : ""} />
+        </label>`;
+        })()}
         <div class="modal-hint">${tHtml("覆盖协议直聊与群聊 AI 回复，可随时关闭通知或声音；网页模式不触发。")}</div>
       </div>
     `;
@@ -6287,10 +6464,40 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="settings-tab-body" role="tabpanel">
             ${tabBodyHtml}
           </div>
-          ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(modal.error))}</div>` : ""}
+          ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(friendlyBackendError(modal.error))}</div>` : ""}
+          <div class="settings-footer-meta">
+            <span>${tHtml("当前版本 v{0}", APP_VERSION)}${updateState.result?.hasUpdate ? ` · ${tHtml("有新版本 v{0}", escapeHtml(updateState.result.latestVersion))}` : ""}</span>
+            <button id="open-about-btn" class="mini-link-btn" type="button">${tHtml("关于一维AI")}</button>
+          </div>
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消")}</button>
             <button id="modal-confirm-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${saving ? `${ICON_SPINNER}${t("保存中...")}` : t("保存")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+  if (modal.kind === "about") {
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card settings-modal-card">
+          <div class="modal-title">${tHtml("关于一维AI")}</div>
+          <div class="modal-desc">${tHtml("多账号 AI 协作客户端：额度总览、账号健康检查、自动批准守则与加密备份。")}</div>
+          <div class="setting-field">
+            <div class="wx-drawer-kv"><span>${tHtml("当前版本")}</span><strong>v${escapeHtml(APP_VERSION)}</strong></div>
+            <div class="wx-drawer-kv"><span>${tHtml("许可证")}</span><strong>Apache-2.0</strong></div>
+            <div class="wx-drawer-kv"><span>${tHtml("上游")}</span><strong>${tHtml("基于开源叠号二次开发，LICENSE 与版权声明保留于仓库根目录")}</strong></div>
+          </div>
+          <div class="setting-field">
+            <div class="setting-field-head"><span class="modal-desc">${tHtml("你的数据存在哪里")}</span></div>
+            <div class="modal-hint">${tHtml("账号与对话数据默认只存本机；开启多端同步后，加密后的备份会经过你选的 WebDAV / 自建同步服务或局域网/中继通道传输——中继只转发加密数据，看不到你的账号与内容，3 分钟或拉取完成后销毁。")}</div>
+          </div>
+          <div class="setting-field">
+            <div class="setting-field-head"><span class="modal-desc">${tHtml("如何彻底删除本地数据")}</span></div>
+            <div class="modal-hint">${tHtml("① 在账号设置页移除全部账号（会清除本机独立浏览资料）；② 卸载应用或清除应用存储（Android：应用信息 → 存储 → 清除数据；桌面端：删除配置目录）；③ 同步端（WebDAV / 自建服务）上的备份文件需另行删除。云端账号及历史对话仍由官方保留，需去各平台自行注销。")}</div>
+          </div>
+          <div class="modal-footer">
+            <button id="modal-cancel-btn" class="btn primary" type="button">${tHtml("关闭")}</button>
           </div>
         </div>
       </div>
@@ -6347,6 +6554,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <div class="modal-card">
           <div class="modal-title">${title}</div>
           <input id="modal-alias-input" class="modal-input" maxlength="60" placeholder="${aliasPlaceholder}" aria-label="${tHtml("备注名称")}" value="${escapeHtml(modal.draft)}" ${saving ? "disabled" : ""} />
+          ${currentAcc ? `<div class="modal-hint">${tHtml("当前全名：{0}", escapeHtml(localizeAccountAlias(currentAcc.alias)))}${currentAcc.autoAlias ? ` · ${tHtml("自动获取，一般为登录邮箱")}` : ""}</div>` : ""}
           ${supportsProxy ? `
             ${pools.length > 0 ? `
               <label class="modal-desc" for="modal-proxy-pool-select">${tHtml("代理方式（绑定代理池或使用独立代理）")}</label>
@@ -6436,7 +6644,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           ${cookieInfo ? `<div class="cookie-detail-box ${cookieInfo.tone}" title="${escapeHtml(cookieInfo.tooltip)}"><span class="cookie-expiry-dot"></span><span>${escapeHtml(cookieInfo.detailText)}</span></div>` : ""}
           <div class="cookie-import-section">
             <label class="modal-desc" for="modal-cookie-import-input">${creating ? t("导入 Cookie（可选，支持从 Chrome 等浏览器登录后粘贴）") : t("导入 Cookie（支持从 Chrome 等浏览器登录后粘贴）")}</label>
-            <textarea id="modal-cookie-import-input" class="modal-textarea compact-cookie-textarea" rows="3" placeholder="${tHtml("粘贴 Cookie 请求头（a=1; b=2）、Netscape cookies.txt 或浏览器导出的 JSON 数组...")}" ${saving ? "disabled" : ""}>${escapeHtml(modal.cookieDraft ?? "")}</textarea>
+            <textarea id="modal-cookie-import-input" class="modal-textarea compact-cookie-textarea masked-secret" rows="3" placeholder="${tHtml("粘贴 Cookie 请求头（a=1; b=2）、Netscape cookies.txt 或浏览器导出的 JSON 数组...")}" ${saving ? "disabled" : ""}>${escapeHtml(modal.cookieDraft ?? "")}</textarea>
+            <div class="cookie-import-actions"><button class="mini-link-btn secret-mask-toggle" type="button" ${saving ? "disabled" : ""}>${tHtml("显示")}</button><span class="modal-hint">${tHtml("默认遮掩显示；导入成功后自动清空。")}</span></div>
             ${creating ? `
               <div class="modal-hint">${tHtml("留空则创建后手动登录；粘贴 Cookie 后点击「创建并打开」将直接导入并登录。")}</div>
             ` : `
@@ -6447,7 +6656,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               </div>
             `}
           </div>
-          ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(modal.error))}</div>` : ""}
+          ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(friendlyBackendError(modal.error))}</div>` : ""}
           ${!creating && currentAcc ? `
           <div class="danger-zone">
             <div class="danger-zone-title">${tHtml("危险区")}</div>
@@ -6625,7 +6834,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             ${pickerContent || `<div class="group-picker-empty">${tHtml("当前没有可用成员，可登录网页或点击右上角添加 API / CLI")}</div>`}
           </div>
           <div id="modal-group-hint" class="modal-hint">${escapeHtml(hintText)}</div>
-          ${gModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(gModal.error))}</div>` : ""}
+          ${gModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(friendlyBackendError(gModal.error))}</div>` : ""}
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消")}</button>
             <button id="modal-confirm-btn" class="btn primary" type="button" ${saving || gModal.selectedMembers.length === 0 ? "disabled" : ""}>${saving ? (editing ? t("保存中...") : t("创建中...")) : (editing ? t("保存") : t("创建群聊"))}</button>
@@ -6678,6 +6887,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   </div>
                 </div>
                 <div class="skill-card-desc">${escapeHtml(s.description || s.content)}</div>
+                <div class="skill-usage-line">${escapeHtml(skillUsageLine(kModal.group.id, s.id))}</div>
               </div>
             `
               )
@@ -6706,6 +6916,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           const meta = resolveMemberMeta(state, m);
           const roleRec = kModal.rolesDraft.find((r) => sameAccountKey(r.member, m));
           const curRole = roleRec?.role ?? "";
+          const memberPref = getGroupMemberPref(kModal.group.id, m);
           const curCueAgentUid = roleRec?.cueAgentUid ?? "";
           const cueAgentsList =
             !meta.isExternal && meta.acc?.providerId === "cue" ? (meta.acc.cueAgents ?? []) : [];
@@ -6757,6 +6968,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 ${renderMemberAvatarNode(state, meta.acc, meta.alias, "mini", meta.ext?.kind)}
                 <span class="role-member-name">${escapeHtml(meta.alias)}</span>
                 <span class="group-provider-tag">${escapeHtml(meta.providerShort)}</span>
+                ${meta.isExternal ? `<span class="role-ext-status">${escapeHtml(extLastCallLine(m.uuid))}</span>` : ""}
               </div>
               <input
                 class="modal-input role-input"
@@ -6769,6 +6981,18 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               />
               ${cueRoleSelectHtml}
               ${bindingHtml}
+              <select
+                class="modal-input modal-select role-pref-select"
+                data-member-pref-group="${escapeHtml(kModal.group.id)}"
+                data-member-pref-provider="${escapeHtml(m.providerId)}"
+                data-member-pref-uuid="${escapeHtml(m.uuid)}"
+                title="${tHtml("必选：每次群发都包含；排除：不参与群发")}"
+                ${saving ? "disabled" : ""}
+              >
+                <option value="" ${!memberPref ? "selected" : ""}>${tHtml("默认参与")}</option>
+                <option value="required" ${memberPref === "required" ? "selected" : ""}>${tHtml("必选：每次必发")}</option>
+                <option value="excluded" ${memberPref === "excluded" ? "selected" : ""}>${tHtml("排除：不参与群发")}</option>
+              </select>
             </div>
           `;
         })
@@ -6819,7 +7043,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <button class="knowledge-tab ${kModal.tab === "adapters" ? "active" : ""}" data-knowledge-tab="adapters" type="button" ${saving ? "disabled" : ""}>${tHtml("站点规则{0}", kModal.adaptersSnap?.hasOverrides ? " *" : "")}</button>
           </div>
           ${tabBody}
-          ${kModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(kModal.error))}</div>` : ""}
+          ${kModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(friendlyBackendError(kModal.error))}</div>` : ""}
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消")}</button>
             <button id="modal-confirm-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${confirmLabel}</button>
@@ -6852,6 +7076,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                     <div class="ext-agent-meta">
                       <div class="ext-agent-name">${escapeHtml(ext.name)}</div>
                       <div class="ext-agent-sub">${escapeHtml(desc)}</div>
+                      <div class="ext-agent-sub">${escapeHtml(extLastCallLine(ext.id))}</div>
                     </div>
                   </div>
                   <div class="skill-card-ops">
@@ -6902,7 +7127,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <button id="ext-agent-save-btn" class="mini-btn primary-text" type="button" ${saving ? "disabled" : ""}>${saving ? t("保存中...") : eModal.editingId ? t("更新成员") : t("+ 保存成员")}</button>
             </div>
           </div>
-          ${eModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(eModal.error))}</div>` : ""}
+          ${eModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(friendlyBackendError(eModal.error))}</div>` : ""}
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${tHtml("完成")}</button>
           </div>
@@ -7061,12 +7286,32 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               : ""
           }
           <div class="pool-tabs-row">
-            ${pools
-              .map((p) => {
-                const cnt = p.proxies.length + (p.subscriptionNodes ?? []).filter((n) => n.enabled).length;
-                return `<button class="pool-tab-btn ${ppModal.poolId === p.id ? "active" : ""}" data-select-pool="${escapeHtml(p.id)}" type="button" ${saving ? "disabled" : ""}>${escapeHtml(p.name)} <span>(${cnt})</span></button>`;
-              })
-              .join("")}
+            ${(() => {
+              // #70：按最近一次测速排序——全部失败的异常池置顶标红，其次按最快节点延迟升序，无检测记录的排最后。
+              const poolSnaps = loadPoolLatencySnaps();
+              const rankSnap = (sn: PoolLatencySnap | undefined): number => (!sn ? 2 : sn.ok ? 1 : 0);
+              const sortedPools = [...pools].sort((a, b) => {
+                const sa = poolSnaps[a.id];
+                const sb = poolSnaps[b.id];
+                if (rankSnap(sa) !== rankSnap(sb)) return rankSnap(sa) - rankSnap(sb);
+                return (sa?.minMs ?? Number.MAX_SAFE_INTEGER) - (sb?.minMs ?? Number.MAX_SAFE_INTEGER);
+              });
+              return sortedPools
+                .map((p) => {
+                  const cnt = p.proxies.length + (p.subscriptionNodes ?? []).filter((n) => n.enabled).length;
+                  const snap = poolSnaps[p.id];
+                  const latSuffix = snap
+                    ? snap.ok && snap.minMs != null
+                      ? ` <span class="pool-tab-lat">${snap.minMs}ms</span>`
+                      : ` <span class="pool-tab-lat bad">${tHtml("异常")}</span>`
+                    : "";
+                  const badTitle = snap && !snap.ok
+                    ? ` title="${escapeHtml(snap.lastOkMs ? t("上次成功检测：{0}", formatLocalDateTime(snap.lastOkMs)) : t("从未成功检测"))}"`
+                    : "";
+                  return `<button class="pool-tab-btn ${ppModal.poolId === p.id ? "active" : ""}${snap && !snap.ok ? " pool-tab-bad" : ""}" data-select-pool="${escapeHtml(p.id)}" type="button" ${saving ? "disabled" : ""}${badTitle}>${escapeHtml(p.name)} <span>(${cnt})</span>${latSuffix}</button>`;
+                })
+                .join("");
+            })()}
             <button id="pool-new-tab-btn" class="pool-tab-btn ${!ppModal.poolId ? "active" : ""}" type="button" ${saving ? "disabled" : ""}>${tHtml("+ 新建池")}</button>
           </div>
           <div class="proxy-pool-grid">
@@ -7149,7 +7394,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                     `
                 }
               </div>
-              ${ppModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(ppModal.error))}</div>` : ""}
+              ${ppModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(friendlyBackendError(ppModal.error))}</div>` : ""}
               <label class="modal-desc" for="pool-timezone-input">${tHtml("联动默认时区（可选）")}</label>
               <input id="pool-timezone-input" class="modal-input" maxlength="64" placeholder="${tHtml("如 America/Los_Angeles（新绑定账号自动应用）")}" value="${escapeHtml(ppModal.timezoneDraft)}" ${saving ? "disabled" : ""} />
               <div class="preset-chips">
@@ -7282,7 +7527,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 </div>`
               : `<div class="modal-hint">${tHtml("暂未添加自定义站点")}</div>`
           }
-          ${cpModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(cpModal.error))}</div>` : ""}
+          ${cpModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(friendlyBackendError(cpModal.error))}</div>` : ""}
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${tHtml("完成")}</button>
           </div>
@@ -7299,6 +7544,16 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <div class="modal-card group-knowledge-modal-card">
           <div class="modal-title">${tHtml("Prompt 快捷指令模板")}</div>
           <div class="modal-desc">${tHtml("在直聊或群聊输入框键入")} <code>/</code> ${tHtml("即可按指令缩写过滤并一键插入模板内容。")}</div>
+          ${(() => {
+            const recentIds = getRecentTemplateIds();
+            const recent = recentIds
+              .map((id) => templates.find((x) => x.id === id))
+              .filter((x): x is PromptTemplate => Boolean(x))
+              .slice(0, 3);
+            return recent.length > 0
+              ? `<div class="modal-hint">${tHtml("最近使用：{0}", recent.map((x) => `/${x.shortcut}`).join(" · "))}</div>`
+              : "";
+          })()}
           <div class="tpl-list">
             ${
               templates.length === 0
@@ -7311,6 +7566,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                         <div class="tpl-item-head">
                           <code class="tpl-shortcut">/${escapeHtml(t.shortcut)}</code>
                           <span class="tpl-title">${escapeHtml(t.title)}</span>
+                          <span class="tpl-cat-tag">${escapeHtml(getTemplateCategory(t))}</span>
                         </div>
                         <div class="tpl-preview">${escapeHtml(t.content)}</div>
                       </div>
@@ -7332,13 +7588,20 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <input id="tpl-shortcut-input" class="modal-input" maxlength="24" placeholder="${tHtml("指令缩写（如 sum / tr / code）")}" value="${escapeHtml(tModal.shortcutDraft)}" ${saving ? "disabled" : ""} />
               <input id="tpl-title-input" class="modal-input" maxlength="40" placeholder="${tHtml("模板名称（如 总结要点）")}" value="${escapeHtml(tModal.titleDraft)}" ${saving ? "disabled" : ""} />
             </div>
+            <div class="sync-inline-row">
+              <label class="modal-desc" for="tpl-category-input">${tHtml("分类")}</label>
+              <select id="tpl-category-input" class="modal-input modal-select" ${saving ? "disabled" : ""}>
+                <option value="auto" ${!getTemplateCategoryOverride(tModal.editingId ?? "") ? "selected" : ""}>${tHtml("自动（按关键词判断）")}</option>
+                ${TPL_CATEGORY_ORDER.map((c) => `<option value="${c}" ${getTemplateCategoryOverride(tModal.editingId ?? "") === c ? "selected" : ""}>${escapeHtml(c)}</option>`).join("")}
+              </select>
+            </div>
             <textarea id="tpl-content-input" class="modal-textarea" rows="3" maxlength="2000" placeholder="${tHtml("输入提示词正文内容…")}" ${saving ? "disabled" : ""}>${escapeHtml(tModal.contentDraft)}</textarea>
             <div class="skill-editor-actions">
               ${tModal.editingId ? `<button id="tpl-cancel-edit-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消编辑")}</button>` : ""}
               <button id="tpl-save-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${saving ? t("保存中...") : tModal.editingId ? t("保存修改") : t("+ 新增模板")}</button>
             </div>
           </div>
-          ${tModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(tModal.error))}</div>` : ""}
+          ${tModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(friendlyBackendError(tModal.error))}</div>` : ""}
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${tHtml("完成")}</button>
           </div>
@@ -7385,7 +7648,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                       <div class="tpl-item-head">
                         ${n.pinned ? `<span class="wx-note-pin">★</span>` : ""}
                         <span class="tpl-title">${escapeHtml(n.title)}</span>
-                        <span class="wx-chat-time">${escapeHtml(formatShortTime(n.updatedAtMs))}</span>
+                        <span class="wx-chat-time" title="${escapeHtml(formatLocalDateTime(n.updatedAtMs))}">${escapeHtml(formatShortTime(n.updatedAtMs))}</span>
                       </div>
                       <div class="tpl-preview">${escapeHtml(n.content.replace(/\s+/g, " ").trim().slice(0, 100))}</div>
                     </div>
@@ -7455,7 +7718,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           </div>
           <textarea id="note-content-input" class="modal-textarea note-content-textarea" rows="10" maxlength="50000" placeholder="${tHtml("记录思路、要点或 AI 产出（支持 Markdown）…")}" ${saving ? "disabled" : ""}>${escapeHtml(nModal.contentDraft)}</textarea>`
           }
-          ${nModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(nModal.error))}</div>` : ""}
+          ${nModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(friendlyBackendError(nModal.error))}</div>` : ""}
           <div class="note-linkage-row">
             <button id="note-copy-btn" class="mini-btn" type="button" ${!nModal.contentDraft.trim() ? "disabled" : ""}>${tHtml("复制正文")}</button>
             ${!isNew ? `<button id="note-export-md-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("导出 .md")}</button>` : ""}
@@ -7663,13 +7926,15 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                           const err = findAccountPageError(state, acc);
                           const ck = formatCookieExpiry(acc);
                           const statusTxt =
-                            acc.authState === "logged_out"
-                              ? t("已失效")
-                              : err
-                                ? t("状态异常")
-                                : pres.state === "limited"
-                                  ? t("已限额")
-                                  : t("正常");
+                            dModal.refreshingAll
+                              ? t("同步中…")
+                              : acc.authState === "logged_out"
+                                ? t("已失效")
+                                : err
+                                  ? t("状态异常")
+                                  : pres.state === "limited"
+                                    ? t("已限额")
+                                    : t("正常");
                           const statusCls =
                             acc.authState === "logged_out" || err
                               ? "err"
@@ -7688,6 +7953,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                               <td>
                                 <div>${escapeHtml(acc.quotaText ? tBackend(acc.quotaText) : pres.state === "limited" ? t("已耗尽") : "—")}</div>
                                 ${pres.resetText ? `<div class="dash-sub-note">${tHtml("重置: {0}", escapeHtml(pres.resetText))}</div>` : ""}
+                                ${renderQuotaSparklineHtml(acc.uuid)}
                               </td>
                               <td><span class="dash-cookie-pill ${ck?.tone ?? "normal"}">${escapeHtml(ck?.shortText ?? (acc.authState === "logged_out" ? t("未登录") : t("有效/未知")))}</span></td>
                               <td>
@@ -7754,7 +8020,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           .map(
             (pageUrl, idx) => `
               <div class="media-preview-pdf-page">
-                <img class="media-preview-pdf-page-img" src="${escapeHtml(pageUrl)}" alt="${escapeHtml(mp.name)} #${idx + 1}" />
+                <img class="media-preview-pdf-page-img" loading="lazy" src="${escapeHtml(pageUrl)}" alt="${escapeHtml(mp.name)} #${idx + 1}" />
                 <div class="media-preview-pdf-page-num">${idx + 1} / ${total}</div>
               </div>
             `
@@ -7768,7 +8034,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       } else if (mp.loading) {
         bodyHtml = `<div class="modal-hint">${tHtml("正在渲染 PDF 预览…")}</div>`;
       } else if (mp.error) {
-        bodyHtml = `<div class="update-error-box" role="alert">${escapeHtml(tBackend(mp.error))}</div>`;
+        bodyHtml = `<div class="update-error-box" role="alert">${escapeHtml(friendlyBackendError(mp.error))}</div>`;
       } else if (previewText) {
         bodyHtml = `<pre class="media-preview-text">${escapeHtml(previewText)}</pre>`;
       } else {
@@ -7777,7 +8043,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     } else if (mp.loading && !previewText && !readyUrl) {
       bodyHtml = `<div class="modal-hint">${tHtml("正在加载预览内容…")}</div>`;
     } else if (mp.error && !previewText) {
-      bodyHtml = `<div class="update-error-box" role="alert">${escapeHtml(tBackend(mp.error))}</div>`;
+      bodyHtml = `<div class="update-error-box" role="alert">${escapeHtml(friendlyBackendError(mp.error))}</div>`;
     } else if (mp.mediaKind === "image") {
       bodyHtml = `<img class="media-preview-img" src="${escapeHtml(readyUrl)}" alt="${escapeHtml(mp.name)}" />`;
     } else if (mp.mediaKind === "video") {
@@ -8044,12 +8310,19 @@ function renderAccountRowHtml(
   `;
 }
 
+// #65：本次暂不处理的冲突 UUID（仅本会话隐藏，不删除任何一方）。
+const snoozedConflictUuids = new Set<string>();
+// #97：已二次确认过的弱口令（换口令后需重新确认）。
+let syncWeakPassAck = "";
+
 function renderConflictsHtml(state: ManagerSnapshot): string {
   return state.conflicts
+    .filter((c) => !snoozedConflictUuids.has(c.uuid))
     .map(
       (c) => `
       <div class="conflict-box">
         <div>${tHtml("检测到 UUID 归属冲突（{0}…），请选择保留归属服务：", escapeHtml(c.uuid.slice(0, 8)))}</div>
+        <div class="modal-hint">${tHtml("两端最后修改时间：同步数据未提供该字段，无法对比。「两者都保留」需后端新增处理模式，暂不可选；点「暂不处理」只是本次隐藏，不会删除任何一方。")}</div>
         <div class="conflict-actions">
           ${c.providers
             .map(
@@ -8057,6 +8330,7 @@ function renderConflictsHtml(state: ManagerSnapshot): string {
                 `<button class="mini-btn" data-resolve-uuid="${escapeHtml(c.uuid)}" data-resolve-provider="${escapeHtml(pid)}" type="button">${tHtml("归属 {0}", escapeHtml(pid.toUpperCase()))}</button>`
             )
             .join("")}
+          <button class="mini-btn" data-snooze-uuid="${escapeHtml(c.uuid)}" type="button">${tHtml("暂不处理")}</button>
         </div>
       </div>
     `
@@ -8158,7 +8432,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
               ${groupPinned ? `<span class="wx-pin-mark" aria-hidden="true">${ICON_PIN}</span>` : ""}
               ${groupMuted ? `<span class="wx-brand-tag muted">${tHtml("免打扰")}</span>` : ""}
               ${isStreaming ? `<span class="loading-status-badge">${tHtml("回复中")}</span>` : ""}
-              ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
+              ${timeText && lastMsg ? `<span class="wx-chat-time" title="${escapeHtml(formatLocalDateTime(lastMsg.createdAtMs))}">${escapeHtml(timeText)}</span>` : ""}
             </div>
             <div class="wx-chat-sub">
               <span class="wx-chat-preview ${hasNeedsAuth ? "warn" : ""}">${escapeHtml(preview)}</span>
@@ -8193,12 +8467,17 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     const pageError = findAccountPageError(state, acc);
     const isAlertSub = presence.state === "offline" || presence.state === "limited";
     const sidebarQuota = buildSidebarQuotaSummary(acc, presence, quotaState);
+    // #51：关键状态（用尽/失效/异常）永不省略，单独成行显示；预览只放消息内容。
+    const statusLine =
+      presence.state === "offline"
+        ? pageError
+          ? friendlyBackendError(pageError)
+          : t("登录态失效，请重登")
+        : presence.state === "limited"
+          ? t("已限额{0}", presence.resetText ? ` · ${presence.resetText}` : "")
+          : "";
     let preview = lightweight ? t("⚡ 轻量原生对话") : t("网页隔离会话");
-    if (presence.state === "offline") {
-      preview = pageError ? tBackend(pageError) : t("登录态失效，请重登");
-    } else if (presence.state === "limited" && !lastMsg) {
-      preview = t("已限额{0}", presence.resetText ? ` · ${presence.resetText}` : "");
-    } else if (lastMsg) {
+    if (lastMsg) {
       preview =
         lastMsg.role === "user"
           ? t("我: {0}", lastMsg.content)
@@ -8206,7 +8485,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
             (lastMsg.media && lastMsg.media.length > 0
               ? t("[附件 {0}]", lastMsg.media.length)
               : lastMsg.status === "error"
-                ? t("[失败] {0}", lastMsg.error ? tBackend(lastMsg.error) : t("发送失败"))
+                ? t("[失败] {0}", lastMsg.error ? friendlyBackendError(lastMsg.error) : t("发送失败"))
                 : t("正在回复…"));
     } else if (!sidebarQuota && acc.quotaText) {
       preview = tBackend(acc.quotaText);
@@ -8241,11 +8520,12 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
               <span class="wx-brand-tag ${lightweight ? "proto" : "web"}">${escapeHtml(localizeProviderShortName(prov))}${lightweight ? t(" ⚡协议") : t(" · 网页")}</span>
               ${directPinned ? `<span class="wx-pin-mark" aria-hidden="true">${ICON_PIN}</span>` : ""}
               ${directMuted ? `<span class="wx-brand-tag muted">${tHtml("免打扰")}</span>` : ""}
-              ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
+              ${timeText && lastMsg ? `<span class="wx-chat-time" title="${escapeHtml(formatLocalDateTime(lastMsg.createdAtMs))}">${escapeHtml(timeText)}</span>` : ""}
             </div>
             <div class="wx-chat-sub">
               <span class="wx-chat-preview ${presence.state === "limited" ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(preview)}</span>
             </div>
+            ${statusLine ? `<div class="wx-chat-status-line" role="status">${escapeHtml(statusLine)}</div>` : ""}
             ${renderSidebarQuotaStrip(acc, sidebarQuota)}
           </div>
         </div>
@@ -8295,7 +8575,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
               <span class="wx-brand-tag ext">${ext.kind === "openai_api" ? "API" : "CLI"}</span>
               ${extPinned ? `<span class="wx-pin-mark" aria-hidden="true">${ICON_PIN}</span>` : ""}
               ${extMuted ? `<span class="wx-brand-tag muted">${tHtml("免打扰")}</span>` : ""}
-              ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
+              ${timeText && lastMsg ? `<span class="wx-chat-time" title="${escapeHtml(formatLocalDateTime(lastMsg.createdAtMs))}">${escapeHtml(timeText)}</span>` : ""}
             </div>
             <div class="wx-chat-sub">
               <span class="wx-chat-preview">${escapeHtml(preview)}</span>
@@ -8334,7 +8614,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
                   <div class="wx-search-hit-top">
                     <span class="wx-search-hit-name">${escapeHtml(h.title)}</span>
                     <span class="wx-brand-tag">${escapeHtml(h.badge)}</span>
-                    <span class="wx-chat-time">${escapeHtml(formatShortTime(h.createdAtMs))}</span>
+                    <span class="wx-chat-time" title="${escapeHtml(formatLocalDateTime(h.createdAtMs))}">${escapeHtml(formatShortTime(h.createdAtMs))}</span>
                   </div>
                   <div class="wx-search-hit-snippet">${escapeHtml(h.snippet)}</div>
                 </button>
@@ -8726,13 +9006,23 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             <span class="me-cell-icon">${ICON_UPDATE}</span>
             <span class="me-cell-main">
               <span class="me-cell-label">${tHtml("检查更新")}</span>
+              <span class="me-cell-sub">${tHtml("当前版本 v{0}", APP_VERSION)}</span>
               ${updateState.installing && updateState.progress ? `<span class="me-cell-sub update-progress-line"><span class="update-progress-track"><span id="me-update-progress-fill" class="update-progress-fill" style="width:${Math.max(0, Math.min(100, updateState.progress.percent ?? 0))}%"></span></span><span id="me-update-progress-text">${escapeHtml(formatProgressSummary(updateState.progress))}</span></span>` : ""}
               ${!updateState.installing && updateState.error ? `<span class="me-cell-sub update-failed-line">${tHtml("下载失败，点按重试")}</span>` : ""}
             </span>
             ${hasUpdate ? `<span class="me-update-badge">v${escapeHtml(updateState.result!.latestVersion)}</span>` : ""}
             <span class="me-cell-arrow">${ICON_CHEVRON_RIGHT}</span>
           </button>
-          ${!updateState.installing && updateState.error ? `<div class="me-update-failed"><span>${escapeHtml(tBackend(updateState.error))}</span><button id="update-retry-btn" class="btn mini-test-btn" type="button">${tHtml("重试")}</button></div>` : ""}
+          ${!updateState.installing && updateState.error ? `<div class="me-update-failed"><span>${escapeHtml(friendlyBackendError(updateState.error))}</span><button id="update-retry-btn" class="btn mini-test-btn" type="button">${tHtml("重试")}</button></div>` : ""}
+          <button id="about-btn" class="me-cell" type="button">
+            <span class="me-cell-icon">${ICON_ABOUT}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">${tHtml("关于一维AI")}</span>
+              <span class="me-cell-sub">${tHtml("版本 · 许可证 · 数据位置 · 彻底删除")}</span>
+            </span>
+            <span class="me-cell-val">v${escapeHtml(APP_VERSION)}</span>
+            <span class="me-cell-arrow">${ICON_CHEVRON_RIGHT}</span>
+          </button>
         </div>
       </div>
     </div>
@@ -8824,7 +9114,7 @@ function formatConversationMarkdown(title: string, messages: GroupChatMessage[])
       lines.push("");
     }
     if (m.error) {
-      lines.push(t("> 状态说明：{0}", tBackend(m.error)), "");
+      lines.push(t("> 状态说明：{0}", friendlyBackendError(m.error)), "");
     }
     lines.push("---", "");
   }
@@ -8931,7 +9221,7 @@ function renderAiNoteActionsHtml(
         const canApprove = act.status === "pending_approval";
         const canUndo = act.status === "executed" && act.kind !== "read";
         const detail = act.error
-          ? tBackend(act.error)
+          ? friendlyBackendError(act.error)
           : act.summary
             ? tBackend(act.summary)
             : "";
@@ -9090,7 +9380,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
               const errHtml =
                 msg.status === "error" || msg.status === "needs_auth"
                   ? `<div class="group-error-box">
-                      ${msg.error ? `<span>${escapeHtml(tBackend(msg.error))}</span>` : ""}
+                      ${msg.error ? `<span>${escapeHtml(friendlyBackendError(msg.error))}</span>` : ""}
                       <div class="direct-error-inline-actions">
                         <button class="btn mini-test-btn" data-direct-retry-msg-id="${escapeHtml(msg.id)}" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("重试")}</button>
                         ${cfg.canSwitchWebView ? `<button class="btn mini-test-btn direct-switch-webview-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("切回网页端处理")}</button>` : ""}
@@ -9350,8 +9640,9 @@ function renderNativeDirectStageCard(
             <span>${tHtml("粘贴 Cue Token / 回调 URL / Cookie")}</span>
             ${isAuthed ? `<button id="cue-toggle-paste-btn" class="mini-link-btn" type="button">${tHtml("收起")}</button>` : ""}
           </div>
-          <textarea id="cue-token-input" class="modal-textarea compact-cookie-textarea" rows="2" placeholder="${tHtml("粘贴 cue://...token=...、cue_session_id 或 Cookie JSON")}" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(cueTokenDraft)}</textarea>
+          <textarea id="cue-token-input" class="modal-textarea compact-cookie-textarea masked-secret" rows="2" placeholder="${tHtml("粘贴 cue://...token=...、cue_session_id 或 Cookie JSON")}" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(cueTokenDraft)}</textarea>
           <div class="cue-token-actions">
+            <button class="mini-link-btn secret-mask-toggle" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("显示")}</button>
             <button id="cue-import-token-btn" class="btn mini-test-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("验证中...") : t("验证并写入")}</button>
           </div>
         </div>
@@ -9366,8 +9657,9 @@ function renderNativeDirectStageCard(
             <span>${tHtml("粘贴回调 URL / OpenAI Token")}</span>
             <button id="dot-toggle-paste-btn" class="mini-link-btn" type="button">${tHtml("收起")}</button>
           </div>
-          <textarea id="dot-callback-input" class="modal-textarea compact-cookie-textarea" rows="2" placeholder="${tHtml("粘贴 http://localhost:1455/auth/callback?code=... 或 Access Token")}" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(dotCallbackDraft)}</textarea>
+          <textarea id="dot-callback-input" class="modal-textarea compact-cookie-textarea masked-secret" rows="2" placeholder="${tHtml("粘贴 http://localhost:1455/auth/callback?code=... 或 Access Token")}" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(dotCallbackDraft)}</textarea>
           <div class="cue-token-actions">
+            <button class="mini-link-btn secret-mask-toggle" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("显示")}</button>
             <button id="dot-complete-callback-btn" class="btn mini-test-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("验证中...") : t("验证并写入")}</button>
           </div>
         </div>
@@ -9658,7 +9950,8 @@ function renderNativeDirectStageCard(
         <div class="cue-token-head">
           <span>${tHtml("导入 Cookie（支持 Netscape / JSON / Cookie Header）")}</span>
         </div>
-        <textarea id="xiaodou-cookie-input" class="modal-textarea compact-cookie-textarea" rows="3" placeholder="${tHtml("粘贴包含 sessionid / sid_tt 的 Cookie...")}" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(xiaodouCookieDraft)}</textarea>
+        <textarea id="xiaodou-cookie-input" class="modal-textarea compact-cookie-textarea masked-secret" rows="3" placeholder="${tHtml("粘贴包含 sessionid / sid_tt 的 Cookie...")}" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(xiaodouCookieDraft)}</textarea>
+        <div class="cue-stage-actions"><button class="mini-link-btn secret-mask-toggle" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("显示")}</button></div>
         <div class="cue-stage-actions">
           <button id="xiaodou-import-cookie-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("验证中...") : t("验证并登录")}</button>
         </div>
@@ -9807,8 +10100,9 @@ function renderRightStage(state: ManagerSnapshot, provider: ProviderInfo): strin
                         <span>${tHtml("粘贴 Cue Token / 回调 URL / Cookie")}</span>
                         <button id="cue-toggle-paste-btn-close" class="mini-link-btn" type="button">${tHtml("收起")}</button>
                       </div>
-                      <textarea id="cue-token-input" class="modal-textarea compact-cookie-textarea" rows="2" placeholder="${tHtml("粘贴 cue://...token=...、cue_session_id 或 Cookie JSON")}" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(cueTokenDraft)}</textarea>
+                      <textarea id="cue-token-input" class="modal-textarea compact-cookie-textarea masked-secret" rows="2" placeholder="${tHtml("粘贴 cue://...token=...、cue_session_id 或 Cookie JSON")}" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(cueTokenDraft)}</textarea>
                       <div class="cue-token-actions">
+                        <button class="mini-link-btn secret-mask-toggle" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("显示")}</button>
                         <button id="cue-import-token-btn" class="btn mini-test-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("验证中...") : t("验证并写入")}</button>
                       </div>
                     </div>
@@ -10554,6 +10848,15 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           (m.senderName ?? "").toLowerCase().includes(groupQ)
       )
     : activeGroup.messages;
+  // #80：超 100 条只渲染最新 100 条，点按钮再往前翻 100 条（搜索时不过滤分页）。
+  const totalGroupMsgs = activeGroup.messages.length;
+  const groupVisibleLimit = groupQ
+    ? visibleGroupMessages.length
+    : (groupMessageVisibleCount[activeGroup.id] ?? GROUP_MSG_PAGE_SIZE);
+  const pagedGroupMessages = groupQ
+    ? visibleGroupMessages
+    : visibleGroupMessages.slice(-groupVisibleLimit);
+  const hasOlderGroupMsgs = !groupQ && totalGroupMsgs > groupVisibleLimit;
 
   let prevGroupMsgMs: number | null = null;
   const msgsHtml =
@@ -10571,7 +10874,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             <div class="group-empty-desc">${tHtml("关键词「{0}」无命中结果。", escapeHtml(groupSearchQuery))}</div>
           </div>
         `
-        : visibleGroupMessages
+        : pagedGroupMessages
             .map((msg: GroupChatMessage) => {
             const showTimeDivider = shouldShowChatTimeDivider(prevGroupMsgMs, msg.createdAtMs);
             prevGroupMsgMs = msg.createdAtMs;
@@ -10731,7 +11034,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               msg.status === "needs_auth"
                 ? `
                   <div class="group-auth-card">
-                    <span>${escapeHtml(msg.error ? tBackend(msg.error) : t("检测到安全授权弹窗，请切到该账号确认后重试"))}</span>
+                    <span>${escapeHtml(msg.error ? friendlyBackendError(msg.error) : t("检测到安全授权弹窗，请切到该账号确认后重试"))}</span>
                     <div class="group-error-ops">
                       <button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重试")}</button>
                       ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
@@ -10742,7 +11045,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                 : msg.status === "error" && msg.error
                   ? `
                     <div class="group-error-box">
-                      <span>${escapeHtml(tBackend(msg.error))}</span>
+                      <span>${escapeHtml(friendlyBackendError(msg.error))}</span>
                       <div class="group-error-ops">
                         <button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重试")}</button>
                         ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
@@ -10977,6 +11280,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             </div>`
           : ""
       }
+      ${hasOlderGroupMsgs ? `<div class="group-load-older-row"><button id="group-load-older-btn" class="mini-btn" type="button">${tHtml("加载更早的消息（还剩 {0} 条）", totalGroupMsgs - groupVisibleLimit)}</button></div>` : ""}
       <div class="group-messages" data-chat-scroll-key="group:${escapeHtml(activeGroup.id)}">${msgsHtml}</div>
       <div class="group-composer ${!isMobile ? "wx-group-composer" : ""}">
         ${
@@ -10985,10 +11289,10 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           <div class="wx-composer-toolbar">
             <div class="wx-toolbar-left">
               <div class="workflow-mode-group compact">
-                <button class="workflow-mode-btn ${workflowMode === "parallel" ? "active" : ""}" data-workflow-mode="parallel" type="button">${tHtml("并行")}</button>
-                <button class="workflow-mode-btn ${workflowMode === "review" ? "active" : ""}" data-workflow-mode="review" type="button">${tHtml("评审")}</button>
-                <button class="workflow-mode-btn ${workflowMode === "a2a_relay" ? "active" : ""}" data-workflow-mode="a2a_relay" type="button">${tHtml("接力")}</button>
-                <button class="workflow-mode-btn ${workflowMode === "commander" ? "active" : ""}" data-workflow-mode="commander" type="button">${tHtml("指挥官")}</button>
+                <button class="workflow-mode-btn ${workflowMode === "parallel" ? "active" : ""}" data-workflow-mode="parallel" type="button" title="${tHtml("并行：所有成员同时作答，适合头脑风暴")}">${tHtml("并行")}</button>
+                <button class="workflow-mode-btn ${workflowMode === "review" ? "active" : ""}" data-workflow-mode="review" type="button" title="${tHtml("评审流：先出初稿，再互相评审，最后定稿")}">${tHtml("评审")}</button>
+                <button class="workflow-mode-btn ${workflowMode === "a2a_relay" ? "active" : ""}" data-workflow-mode="a2a_relay" type="button" title="${tHtml("接力：按顺序传递，每人接着上一个人继续")}">${tHtml("接力")}</button>
+                <button class="workflow-mode-btn ${workflowMode === "commander" ? "active" : ""}" data-workflow-mode="commander" type="button" title="${tHtml("指挥官：拆解任务并派活（最多 {0} 轮）", maxRelayHops)}">${tHtml("指挥官")}</button>
               </div>
               ${commanderSelectHtml}
               ${
@@ -11035,11 +11339,12 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         <div class="group-workflow-bar">
           <div class="workflow-mode-group">
             <span class="workflow-label">${tHtml("模式")}</span>
-            <button class="workflow-mode-btn ${workflowMode === "parallel" ? "active" : ""}" data-workflow-mode="parallel" type="button">${tHtml("并行")}</button>
-            <button class="workflow-mode-btn ${workflowMode === "review" ? "active" : ""}" data-workflow-mode="review" type="button">${tHtml("评审流")}</button>
-            <button class="workflow-mode-btn ${workflowMode === "a2a_relay" ? "active" : ""}" data-workflow-mode="a2a_relay" type="button">${tHtml("A2A接力")}</button>
-            <button class="workflow-mode-btn ${workflowMode === "commander" ? "active" : ""}" data-workflow-mode="commander" type="button">${tHtml("指挥官")}</button>
+            <button class="workflow-mode-btn ${workflowMode === "parallel" ? "active" : ""}" data-workflow-mode="parallel" type="button" title="${tHtml("并行：所有成员同时作答，适合头脑风暴")}">${tHtml("并行")}</button>
+            <button class="workflow-mode-btn ${workflowMode === "review" ? "active" : ""}" data-workflow-mode="review" type="button" title="${tHtml("评审流：先出初稿，再互相评审，最后定稿")}">${tHtml("评审流")}</button>
+            <button class="workflow-mode-btn ${workflowMode === "a2a_relay" ? "active" : ""}" data-workflow-mode="a2a_relay" type="button" title="${tHtml("接力：按顺序传递，每人接着上一个人继续")}">${tHtml("A2A接力")}</button>
+            <button class="workflow-mode-btn ${workflowMode === "commander" ? "active" : ""}" data-workflow-mode="commander" type="button" title="${tHtml("指挥官：拆解任务并派活（最多 {0} 轮）", maxRelayHops)}">${tHtml("指挥官")}</button>
           </div>
+          <div class="workflow-mode-hint">${escapeHtml(workflowModeHint(workflowMode, maxRelayHops))}</div>
           ${commanderSelectHtml}
           ${workflowMode === "a2a_relay" || workflowMode === "commander" ? `
             <div class="workflow-hops-group">
@@ -11150,9 +11455,322 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
   `;
 }
 
+// #93：启动应用锁守门。锁开启且未通过时 render() 直接返回，主界面（包括消息内容）
+ // 不渲染、不闪现；通过后才置 true。初始值按本地锁开关决定。
+let appLockUnlocked = !isAppLockEnabled();
+
+/* ================= #75：高频区局部更新 =================
+   消息列表与额度条只更新变化的节点，不做全量 innerHTML 重渲染。
+   策略：快照推送时先算内容签名——
+   - 仅额度变了：就地 patch 额度条；
+   - 消息内容变了但行集合不变：按 data-chat-key 逐行 patch 时间/预览/未读徽章/额度条；
+   - 行增减、置顶/免打扰、登录态翻转、弹窗打开中等情况：返回 false，走全量 render()。
+   不承诺全量虚拟 DOM 重写。 */
+
+function quotaSignature(state: ManagerSnapshot): string {
+  return state.accounts
+    .map((a) => `${a.providerId}:${a.uuid}:${a.authState}:${a.quotaPercent ?? ""}:${a.quotaText ?? ""}:${a.cookieExpiresAtMs ?? ""}`)
+    .join("|");
+}
+
+function snapshotContentSignature(state: ManagerSnapshot): string {
+  const parts: string[] = [];
+  for (const g of state.groupChats) {
+    const last = g.messages[g.messages.length - 1];
+    parts.push(
+      `g:${g.id}:${g.messages.length}:${last?.createdAtMs ?? 0}:${g.messages.some((m) => m.status === "queued" || m.status === "sending" || m.status === "streaming") ? 1 : 0}:${groupHasNeedsAuth(g) ? 1 : 0}`
+    );
+  }
+  for (const acc of state.accounts) {
+    parts.push(`a:${acc.providerId}:${acc.uuid}:${acc.authState}:${resolveAccountPresence(state, acc).state}`);
+  }
+  for (const dc of state.cueDirectChats ?? []) {
+    const last = dc.messages[dc.messages.length - 1];
+    parts.push(`d:${dc.providerId ?? "cue"}:${dc.accountUuid}:${dc.messages.length}:${last?.createdAtMs ?? 0}`);
+  }
+  for (const ext of state.externalAgents ?? []) parts.push(`e:${ext.id}`);
+  return parts.join("|");
+}
+
+/** 就地更新全部额度条（宽/文案/档位）：只改变化的节点。 */
+function patchQuotaDom(state: ManagerSnapshot): void {
+  for (const acc of state.accounts) {
+    const strip = document.querySelector<HTMLElement>(
+      `[data-quota-hover-provider="${CSS.escape(acc.providerId)}"][data-quota-hover-uuid="${CSS.escape(acc.uuid)}"]`
+    );
+    if (!strip) continue;
+    const presence = resolveAccountPresence(state, acc);
+    const summary = buildSidebarQuotaSummary(acc, presence, resolveQuotaState(acc));
+    if (!summary) continue;
+    const bar = strip.querySelector<HTMLElement>(".wx-quota-bar > i");
+    if (bar && summary.barPct !== null) bar.style.width = `${summary.barPct}%`;
+    const wide = strip.querySelector<HTMLElement>(".wx-quota-text-wide");
+    if (wide && wide.textContent !== summary.wideText) wide.textContent = summary.wideText;
+    const narrow = strip.querySelector<HTMLElement>(".wx-quota-text-narrow");
+    if (narrow && narrow.textContent !== summary.narrowText) narrow.textContent = summary.narrowText;
+    strip.classList.toggle("limited", summary.tone === "limited");
+    strip.classList.toggle("low", summary.tone === "low");
+  }
+}
+
+function setRowTime(row: HTMLElement, ms: number | null): void {
+  const top = row.querySelector<HTMLElement>(".wx-chat-top");
+  const el = row.querySelector<HTMLElement>(".wx-chat-time");
+  if (ms === null) { el?.remove(); return; }
+  const text = formatShortTime(ms);
+  if (el) {
+    if (el.textContent !== text) el.textContent = text;
+    el.setAttribute("title", formatLocalDateTime(ms));
+    return;
+  }
+  if (top) {
+    top.insertAdjacentHTML("beforeend", `<span class="wx-chat-time" title="${escapeHtml(formatLocalDateTime(ms))}">${escapeHtml(text)}</span>`);
+  }
+}
+
+function setRowPreview(row: HTMLElement, preview: string): void {
+  const el = row.querySelector<HTMLElement>(".wx-chat-preview");
+  if (el && el.textContent !== preview) el.textContent = preview;
+}
+
+function syncRowUnreadBadge(row: HTMLElement, unread: number, muted: boolean): boolean {
+  const avatar = row.querySelector<HTMLElement>(".wx-chat-avatar");
+  if (!avatar) return false;
+  const badge = avatar.querySelector<HTMLElement>(".wx-unread-badge");
+  const want = !muted && unread > 0;
+  const label = unread > 99 ? "99+" : String(unread);
+  if (want) {
+    if (badge) {
+      if (badge.textContent !== label) badge.textContent = label;
+    } else {
+      avatar.insertAdjacentHTML("beforeend", renderUnreadBadgeHtml(unread));
+    }
+  } else if (badge) {
+    badge.remove();
+  }
+  return true;
+}
+
+type AnyChatMessage = ManagerSnapshot["groupChats"][number]["messages"][number];
+
+function groupPreviewText(
+  state: ManagerSnapshot,
+  g: ManagerSnapshot["groupChats"][number],
+  lastMsg: AnyChatMessage | undefined
+): string {
+  if (!lastMsg) return t("{0} 位成员 · 点击开始群聊", g.members.length);
+  const sender = resolveGroupMessageSenderName(state, lastMsg);
+  if (lastMsg.status === "needs_auth") return t("[待授权] {0}", sender);
+  if (lastMsg.role === "user") return t("我: {0}", lastMsg.content);
+  if (lastMsg.status === "queued") return t("{0}: 排队等待回复…", sender);
+  if (lastMsg.content) return `${sender}: ${lastMsg.content}`;
+  if (lastMsg.media && lastMsg.media.length > 0) return t("{0}: [附件 {1}]", sender, lastMsg.media.length);
+  return t("{0} 正在回复…", sender);
+}
+
+function directStatusLine(state: ManagerSnapshot, acc: AccountRecord): string {
+  const presence = resolveAccountPresence(state, acc);
+  if (presence.state === "offline") {
+    const err = findAccountPageError(state, acc);
+    return err ? friendlyBackendError(err) : t("登录态失效，请重登");
+  }
+  if (presence.state === "limited") {
+    return t("已限额{0}", presence.resetText ? ` · ${presence.resetText}` : "");
+  }
+  return "";
+}
+
+function setRowStatusLine(row: HTMLElement, statusLine: string): void {
+  const body = row.querySelector<HTMLElement>(".wx-chat-body");
+  const el = row.querySelector<HTMLElement>(".wx-chat-status-line");
+  if (!statusLine) { el?.remove(); return; }
+  if (el) {
+    if (el.textContent !== statusLine) el.textContent = statusLine;
+    return;
+  }
+  const sub = row.querySelector<HTMLElement>(".wx-chat-sub");
+  const html = `<div class="wx-chat-status-line" role="status">${escapeHtml(statusLine)}</div>`;
+  if (sub) sub.insertAdjacentHTML("afterend", html);
+  else body?.insertAdjacentHTML("beforeend", html);
+}
+
+function directPreviewText(
+  state: ManagerSnapshot,
+  acc: AccountRecord,
+  lastMsg: AnyChatMessage | undefined
+): string {
+  const presence = resolveAccountPresence(state, acc);
+  const lightweight = usesNativeDirectStage(acc);
+  if (lastMsg) {
+    if (lastMsg.role === "user") return t("我: {0}", lastMsg.content);
+    return (
+      lastMsg.content.trim() ||
+      (lastMsg.media && lastMsg.media.length > 0
+        ? t("[附件 {0}]", lastMsg.media.length)
+        : lastMsg.status === "error"
+          ? t("[失败] {0}", lastMsg.error ? friendlyBackendError(lastMsg.error) : t("发送失败"))
+          : t("正在回复…"))
+    );
+  }
+  const sidebarQuota = buildSidebarQuotaSummary(acc, presence, resolveQuotaState(acc));
+  if (!sidebarQuota && acc.quotaText) return tBackend(acc.quotaText);
+  if (sidebarQuota) return lightweight ? t("点击开始对话") : t("点击打开会话");
+  return lightweight ? t("⚡ 轻量原生对话") : t("网页隔离会话");
+}
+
+function extPreviewText(
+  ext: ManagerSnapshot["externalAgents"][number],
+  lastMsg: AnyChatMessage | undefined
+): string {
+  if (!lastMsg) {
+    return ext.kind === "openai_api"
+      ? ext.model || ext.baseUrl || "OpenAI API"
+      : `${ext.command} ${ext.args.join(" ")}`.trim() || t("本地 CLI");
+  }
+  if (lastMsg.role === "user") return t("我: {0}", lastMsg.content);
+  return (
+    lastMsg.content.trim() ||
+    (lastMsg.status === "error" ? t("[失败] {0}", lastMsg.error ?? t("发送失败")) : t("正在回复…"))
+  );
+}
+
+/** 与 renderMobileMessagesTab 相同的过滤口径，只算行 key 集合（不拼 HTML）。 */
+function mobileMessageRowKeys(state: ManagerSnapshot): string[] {
+  const q = mobileMessagesQuery.trim().toLowerCase();
+  const effectiveFilter = resolveEffectiveChatFilter(buildChatPlatformFilterPills(state));
+  const keys: string[] = [];
+  if (effectiveFilter === "all" || effectiveFilter === "group") {
+    for (const g of state.groupChats) {
+      const memberNames = g.members
+        .map((m) => resolveMemberMeta(state, m).alias)
+        .filter(Boolean)
+        .join(" ");
+      if (q && !g.name.toLowerCase().includes(q) && !memberNames.toLowerCase().includes(q)) continue;
+      keys.push(unreadKeyForGroup(g.id));
+    }
+  }
+  for (const acc of state.accounts) {
+    if (effectiveFilter !== "all" && effectiveFilter !== acc.providerId) continue;
+    const prov = state.providers.find((p) => p.id === acc.providerId);
+    if (!prov || !prov.enabled) continue;
+    if (
+      q &&
+      !acc.alias.toLowerCase().includes(q) &&
+      !prov.name.toLowerCase().includes(q) &&
+      !prov.shortName.toLowerCase().includes(q) &&
+      !(acc.quotaText ?? "").toLowerCase().includes(q)
+    ) {
+      continue;
+    }
+    keys.push(unreadKeyForAccount(acc.providerId, acc.uuid));
+  }
+  for (const ext of state.externalAgents ?? []) {
+    if (effectiveFilter !== "all" && effectiveFilter !== "external") continue;
+    const pid: ProviderId = ext.kind === "openai_api" ? "api" : "cli";
+    if (
+      q &&
+      !ext.name.toLowerCase().includes(q) &&
+      !(ext.model ?? "").toLowerCase().includes(q) &&
+      !(ext.command ?? "").toLowerCase().includes(q)
+    ) {
+      continue;
+    }
+    keys.push(unreadKeyForAccount(pid, ext.id));
+  }
+  return keys;
+}
+
+/**
+ * 按 key diff 逐行 patch 移动端消息列表；行集合变化时返回 false（调用方全量渲染）。
+ * 只在 mobileTab === "messages" 且无弹窗时调用。
+ */
+function patchMessageListDom(state: ManagerSnapshot): boolean {
+  const rows = [...document.querySelectorAll<HTMLElement>(".wx-mob-chat-row[data-chat-key]")];
+  if (rows.length === 0) return false;
+  const expected = new Set(mobileMessageRowKeys(state));
+  const actual = new Set(rows.map((r) => r.dataset.chatKey ?? ""));
+  if (expected.size !== actual.size) return false;
+  for (const k of expected) if (!actual.has(k)) return false;
+  const directChatMap = new Map(
+    (state.cueDirectChats ?? []).map((c) => [`${c.providerId ?? "cue"}:${c.accountUuid}`, c])
+  );
+  for (const row of rows) {
+    const key = row.dataset.chatKey ?? "";
+    const groupId = row.dataset.selectGroupId;
+    if (groupId) {
+      const g = state.groupChats.find((gg) => gg.id === groupId);
+      if (!g) return false;
+      const lastMsg = g.messages[g.messages.length - 1];
+      setRowTime(row, lastMsg ? lastMsg.createdAtMs : null);
+      setRowPreview(row, groupPreviewText(state, g, lastMsg));
+      if (!syncRowUnreadBadge(row, getUnreadCount(unreadKeyForGroup(g.id)), mutedChatKeys.has(key))) return false;
+      continue;
+    }
+    const extId = row.dataset.mobileExtChatId;
+    if (extId) {
+      const ext = (state.externalAgents ?? []).find((e) => e.id === extId);
+      if (!ext) return false;
+      const pid: ProviderId = ext.kind === "openai_api" ? "api" : "cli";
+      const dc = directChatMap.get(`${pid}:${ext.id}`);
+      const lastMsg = dc?.messages[dc.messages.length - 1];
+      setRowTime(row, lastMsg ? lastMsg.createdAtMs : null);
+      setRowPreview(row, extPreviewText(ext, lastMsg));
+      if (!syncRowUnreadBadge(row, getUnreadCount(unreadKeyForAccount(pid, ext.id)), mutedChatKeys.has(key))) return false;
+      continue;
+    }
+    const uuid = row.dataset.switchUuid;
+    const pid = row.dataset.providerId as ProviderId | undefined;
+    if (!uuid || !pid) return false;
+    const acc = state.accounts.find((a) => a.providerId === pid && a.uuid === uuid);
+    if (!acc) return false;
+    const dc = directChatMap.get(`${pid}:${uuid}`);
+    const lastMsg = dc?.messages[dc.messages.length - 1];
+    setRowTime(row, lastMsg ? lastMsg.createdAtMs : null);
+    setRowPreview(row, directPreviewText(state, acc, lastMsg));
+    setRowStatusLine(row, directStatusLine(state, acc));
+    if (!syncRowUnreadBadge(row, getUnreadCount(unreadKeyForAccount(pid, uuid)), mutedChatKeys.has(key))) return false;
+  }
+  return true;
+}
+
+/** 快照推送的局部更新快路径：能 patch 则返回 true（调用方跳过全量 render）。 */
+function tryPartialUpdate(next: ManagerSnapshot, prev: ManagerSnapshot | null): boolean {
+  if (!prev) return false;
+  if (modal.kind !== "none") return false;
+  if (!isMobilePlatform(next.platform)) return false;
+  if (mobileTab !== "messages") return false;
+  const contentChanged = snapshotContentSignature(prev) !== snapshotContentSignature(next);
+  const quotaChanged = quotaSignature(prev) !== quotaSignature(next);
+  if (!contentChanged && !quotaChanged) return true;
+  if (contentChanged && !patchMessageListDom(next)) return false;
+  patchQuotaDom(next);
+  announceAlertChanges(next);
+  return true;
+}
+
+/** #55：每账号 7 天剩余额度迷你曲线 + 线性拟合的预计用尽日（本机采样，见 yiwei.ts）。 */
+function renderQuotaSparklineHtml(uuid: string): string {
+  const pts = getQuotaHistory(uuid);
+  if (pts.length === 0) {
+    return `<div class="dash-sub-note">${tHtml("7 天曲线收集中（每天记 1 点）")}</div>`;
+  }
+  const w = 84;
+  const h = 24;
+  const xs = pts.map((_, i) => (pts.length === 1 ? w / 2 : (i / (pts.length - 1)) * w));
+  const ys = pts.map((p) => h - 3 - (p.remaining / 100) * (h - 6));
+  const points = pts.map((_, i) => `${xs[i].toFixed(1)},${ys[i].toFixed(1)}`).join(" ");
+  const days = estimateDepletionDays(uuid);
+  const est =
+    days !== null
+      ? tHtml("按近 {0} 天趋势，预计 {1} 天后用尽", pts.length, days)
+      : tHtml("近 {0} 天趋势平稳", pts.length);
+  return `<div class="dash-quota-history"><svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" role="img" aria-label="${tHtml("近 7 天剩余额度曲线")}"><polyline points="${points}" fill="none" stroke="#1C5A8C" stroke-width="1.5" /></svg><div class="dash-sub-note">${est}</div></div>`;
+}
+
 function render(): void {
   const root = document.querySelector<HTMLElement>("#app");
   if (!root || !snapshot) return;
+  if (!appLockUnlocked) return;
   const sameModal = modal.kind !== "none" && modal.kind === lastRenderedModalKind;
   saveScrollPosition(sameModal);
 
@@ -12283,6 +12901,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     rerenderPreservingScroll();
   });
 
+  // #80：群聊消息往前翻页（每次 +100 条）。
+  document.querySelector("#group-load-older-btn")?.addEventListener("click", () => {
+    const gid = state.activeGroupId;
+    if (!gid) return;
+    groupMessageVisibleCount[gid] = (groupMessageVisibleCount[gid] ?? GROUP_MSG_PAGE_SIZE) + GROUP_MSG_PAGE_SIZE;
+    render();
+  });
+
   document.querySelector("#group-export-md-btn")?.addEventListener("click", () => {
     const activeGroup = state.activeGroupId
       ? state.groupChats.find((g) => g.id === state.activeGroupId)
@@ -12664,6 +13290,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const chosen = (groupTargets[gid] ?? []).filter((t) =>
       group?.members.some((m) => sameAccountKey(m, t))
     );
+    // #60：成员必选/排除偏好（本机）：必选成员即使不在本次点选目标里也加入；排除成员一律剔除。
+    // 未设任何偏好时行为不变（targetMembers 为 null 即全体）；显式 @ 提及的成员不受排除影响。
+    const memberPrefs = loadGroupMemberPrefs()[gid] ?? {};
+    const prefOf = (m: AccountKey): GroupMemberPref | undefined => memberPrefs[memberPrefKey(m)];
+    const hasMemberPrefs = Object.keys(memberPrefs).length > 0;
+    const chosenWithPrefs = [...chosen];
+    for (const m of group?.members ?? []) {
+      if (prefOf(m) === "required" && !chosenWithPrefs.some((t) => sameAccountKey(t, m))) chosenWithPrefs.push(m);
+    }
+    const finalChosen = chosenWithPrefs.filter((t) => prefOf(t) !== "excluded");
+    const allEligible = (group?.members ?? []).filter((m) => prefOf(m) !== "excluded");
     const membersForMention = (group?.members ?? []).map((m) => ({
       key: m,
       alias: resolveMemberMeta(state, m).alias,
@@ -12672,7 +13309,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const inline = extractComposerAtMentions(combinedContent, membersForMention);
     let chosenAutoChannels: string[] = [];
     if (!inline.isAll) {
-      const explicitForConflict = inline.hasMention ? inline.targets : chosen;
+      const explicitForConflict = inline.hasMention ? inline.targets : finalChosen;
       const conflictCats = new Set(
         explicitForConflict.map((t) => resolveMemberCategory(state, t).id)
       );
@@ -12697,12 +13334,26 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       ok = await callCommand("send_group_message", {
         groupId: gid,
         content: combinedContent,
-        targetMembers: chosen.length > 0 ? chosen : null,
+        targetMembers: finalChosen.length > 0 ? finalChosen : hasMemberPrefs && allEligible.length > 0 ? allEligible : null,
         autoChannels: chosenAutoChannels.length > 0 ? chosenAutoChannels : null,
         attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
       });
       if (ok) {
         forceChatScrollBottomKeys.add(`group:${gid}`);
+        // #62：启用的共享技能本次计一次引用；#69：外部成员本次计一次调用。
+        for (const sk of group?.sharedSkills ?? []) {
+          if (sk.enabled) recordSkillUsage(gid, sk.id);
+        }
+        const calledExt = new Set<string>();
+        for (const t of finalChosen) {
+          if (resolveMemberMeta(state, t).isExternal) calledExt.add(t.uuid);
+        }
+        for (const catId of chosenAutoChannels) {
+          for (const m of group?.members ?? []) {
+            if (resolveMemberMeta(state, m).isExternal && resolveMemberCategory(state, m).id === catId) calledExt.add(m.uuid);
+          }
+        }
+        calledExt.forEach((id) => recordExtCall(id));
       }
     } finally {
       groupSending = false;
@@ -12747,6 +13398,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       onDraftChange(nextVal);
       const nextCursor = activeStart + picked.content.length;
       inputEl.setSelectionRange(nextCursor, nextCursor);
+      recordTemplateUse(picked.id);
       hide();
     };
 
@@ -12808,7 +13460,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         return;
       }
       activeStart = slashStart;
-      filtered = matched.slice(0, 12);
+      // #64：最近使用的模板排在前面。
+      const recentIds = getRecentTemplateIds();
+      filtered = [...matched]
+        .sort((a, b) => {
+          const ai = recentIds.indexOf(a.id);
+          const bi = recentIds.indexOf(b.id);
+          return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi);
+        })
+        .slice(0, 12);
       activeIdx = 0;
       renderMenu();
     };
@@ -13347,6 +14007,39 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     modal.uiZoomPercent = 100;
     syncZoomControlsDom(100);
     void applyFrontendUiZoom(100, false);
+  });
+  // #48：设置首页“外观”区的主题切换（与左栏/“我”页同一入口）。
+  document.querySelector("#modal-theme-cycle-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "settings") return;
+    cycleThemeMode();
+  });
+  // #92：跟随系统字体大小开关（本机偏好，立即生效）。
+  document.querySelector<HTMLInputElement>("#modal-follow-system-font-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "settings") return;
+    setFollowSystemFontEnabled((ev.currentTarget as HTMLInputElement).checked);
+    cachedSystemFontScale = null;
+    if (snapshot) syncAndroidDocumentZoom(clampUiZoomPercent(snapshot.settings.uiZoomPercent));
+  });
+  // #74：通知按事件细分（本机偏好）。
+  const bindNotifyPref = (id: string, key: keyof NotifyPrefs) => {
+    document.querySelector<HTMLInputElement>(id)?.addEventListener("change", (ev) => {
+      if (modal.kind !== "settings") return;
+      const prefs = loadNotifyPrefs();
+      prefs[key] = (ev.currentTarget as HTMLInputElement).checked;
+      saveNotifyPrefs(prefs);
+    });
+  };
+  bindNotifyPref("#modal-notify-login-checkbox", "loginFailure");
+  bindNotifyPref("#modal-notify-quota-checkbox", "quotaExhausted");
+  bindNotifyPref("#modal-notify-sync-checkbox", "syncDone");
+  // #68：关于页入口（设置底部与“我”页）。
+  document.querySelector("#open-about-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "settings") return;
+    await setModal({ kind: "about" });
+  });
+  document.querySelector("#about-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "none") return;
+    await setModal({ kind: "about" });
   });
 
   document.querySelector("#sync-btn")?.addEventListener("click", () => {
@@ -13914,6 +14607,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
         cur.importSummary = res.summary;
+        noteSyncDone();
       }
     } catch (err) {
       if (modal === cur) cur.error = String(err);
@@ -14290,6 +14984,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
         cur.importSummary = res.summary;
+        noteSyncDone();
       }
     } catch (err) {
       if (modal === cur) cur.error = String(err);
@@ -14323,6 +15018,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
         cur.importSummary = res.summary;
+        noteSyncDone();
       }
     } catch (err) {
       if (modal === cur) cur.error = String(err);
@@ -14342,6 +15038,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       render();
       return;
     }
+    // #97：弱口令二次确认（第一次点只提示，换口令后需重新确认）。
+    if (scorePassphraseStrength(cur.fileExportPassDraft).score < 2 && syncWeakPassAck !== cur.fileExportPassDraft) {
+      syncWeakPassAck = cur.fileExportPassDraft;
+      cur.error = t("备份口令较弱（建议 12 位以上并混用大小写、数字与符号）；确认要用这个弱口令请再点一次「导出备份」。");
+      render();
+      return;
+    }
     cur.fileExportBusy = true;
     cur.error = undefined;
     cur.copyHint = undefined;
@@ -14354,6 +15057,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
       if (modal === cur) {
         cur.fileExportResult = res;
+        syncWeakPassAck = "";
+        markBackupDone();
       }
     } catch (err) {
       if (modal === cur) cur.error = String(err);
@@ -14415,6 +15120,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
         cur.importSummary = res.summary;
+        noteSyncDone();
       }
     } catch (err) {
       if (modal === cur) cur.error = String(err);
@@ -14849,6 +15555,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
               }
             }
             cur.subTestMap = nextMap;
+            if (cur.poolId) recordPoolLatencySnap(cur.poolId, Object.values(nextMap));
           }
         } else {
           const lines = cur.proxiesDraft.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
@@ -14860,6 +15567,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           });
           if (modal === cur) {
             cur.testResults = res;
+            if (cur.poolId) recordPoolLatencySnap(cur.poolId, res);
           }
         }
       } catch (err) {
@@ -15261,6 +15969,26 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
     });
 
+    // #95：密钥类导入框显示/隐藏切换（在所属导入框内找 textarea，不依赖全局 id）。
+    document.querySelectorAll<HTMLButtonElement>(".secret-mask-toggle").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const scope = btn.closest(".cue-token-box, .cookie-import-section");
+        const ta = scope?.querySelector<HTMLTextAreaElement>("textarea");
+        if (!ta) return;
+        const masked = ta.classList.toggle("masked-secret");
+        btn.textContent = masked ? t("显示") : t("隐藏");
+      });
+    });
+    // #97：口令强度条实时更新（只改 meter 节点，不整页重渲染）。
+    const bindPassStrength = (inputId: string, meterId: string) => {
+      const input = document.querySelector<HTMLInputElement>(inputId);
+      input?.addEventListener("input", () => {
+        const meter = document.querySelector<HTMLElement>(meterId);
+        if (meter) meter.outerHTML = renderPassphraseStrengthHtml(input.value, meterId.slice(1));
+      });
+    };
+    bindPassStrength("#sync-file-export-pass", "#sync-file-export-pass-strength");
+    bindPassStrength("#sync-webdav-sync-pass", "#sync-webdav-sync-pass-strength");
     const cueTokenInput = document.querySelector<HTMLTextAreaElement>("#cue-token-input");
     cueTokenInput?.addEventListener("input", () => {
       cueTokenDraft = cueTokenInput.value;
@@ -15899,6 +16627,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (uuid && keepProviderId) {
         await callCommand("resolve_uuid_conflict", { keepProviderId, uuid });
       }
+    });
+  });
+  // #65：冲突“暂不处理”（仅本会话隐藏，不删除任何一方）。
+  document.querySelectorAll<HTMLElement>("[data-snooze-uuid]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const uuid = btn.dataset.snoozeUuid;
+      if (!uuid) return;
+      snoozedConflictUuids.add(uuid);
+      render();
     });
   });
 
@@ -16821,6 +17558,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
     }
     if (imported && modal === currentModal) {
+      currentModal.cookieDraft = "";
       await setModal({ kind: "none" });
     }
   });
@@ -17103,6 +17841,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       } else {
         modal.rolesDraft.push({ member: key, role: "", cueAgentUid: nextUid });
       }
+    });
+  });
+
+  // #60：成员必选/排除偏好（本机保存，改后即生效）。
+  document.querySelectorAll<HTMLSelectElement>("[data-member-pref-provider]").forEach((sel) => {
+    sel.addEventListener("change", () => {
+      const gid = sel.dataset.memberPrefGroup;
+      const pid = sel.dataset.memberPrefProvider;
+      const uuid = sel.dataset.memberPrefUuid;
+      if (!gid || !pid || !uuid) return;
+      const key: AccountKey = { providerId: pid, uuid };
+      setGroupMemberPref(gid, key, sel.value === "required" ? "required" : sel.value === "excluded" ? "excluded" : undefined);
     });
   });
 
@@ -18033,6 +18783,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         });
       },
       refreshQuota: () => callCommand("trigger_quota_sync"),
+      // #73：切到最佳可用号（已登录账号中剩余额度最高的那个）。
+      switchToBestAccount: async () => {
+        const accs = snapshot?.accounts ?? state.accounts;
+        const authed = accs
+          .filter((a) => a.authState === "authenticated")
+          .map((a) => ({ a, rem: accountRemaining(a) }))
+          .sort((x, y) => (y.rem ?? -1) - (x.rem ?? -1));
+        const best = authed[0];
+        if (!best) return false;
+        return callCommand("switch_account", { providerId: best.a.providerId, uuid: best.a.uuid });
+      },
       exportBackup: async (passphrase) => {
         const s = snapshot ?? state;
         const res = await invoke<ExportSyncBundleResponse>("export_sync_bundle", {
@@ -18049,6 +18810,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         a.click();
         a.remove();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
+        markBackupDone();
         return { filename: res.filename, bytes: res.bundleJson.length };
       },
     });
@@ -18521,6 +19283,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         content: cur.contentDraft.trim(),
       });
       if (modal === cur) {
+        // #64：保存分类覆盖（新建模板按 shortcut 反查刚保存的 id）。
+        const catSel = document.querySelector<HTMLSelectElement>("#tpl-category-input");
+        const catVal = catSel?.value ?? "auto";
+        const savedId = cur.editingId ?? snapshot.promptTemplates?.find((tp) => tp.shortcut === cur.shortcutDraft.trim())?.id;
+        if (savedId) setTemplateCategoryOverride(savedId, catVal === "auto" ? undefined : (catVal as TemplateCategory));
         cur.editingId = null;
         cur.shortcutDraft = "";
         cur.titleDraft = "";
@@ -18679,6 +19446,446 @@ function groupModalVisualSignature(s: ManagerSnapshot): string {
   });
 }
 
+/* ================= #74：通知按事件细分（本机偏好，不动后端设置字段） ================= */
+const NOTIFY_PREFS_KEY = "yiwei_notify_prefs_v1";
+type NotifyPrefs = { loginFailure: boolean; quotaExhausted: boolean; syncDone: boolean };
+function loadNotifyPrefs(): NotifyPrefs {
+  try {
+    const raw = localStorage.getItem(NOTIFY_PREFS_KEY);
+    if (raw) {
+      const p = JSON.parse(raw) as Partial<NotifyPrefs>;
+      return {
+        loginFailure: p.loginFailure !== false,
+        quotaExhausted: p.quotaExhausted !== false,
+        syncDone: p.syncDone !== false,
+      };
+    }
+  } catch { /* ignore */ }
+  return { loginFailure: true, quotaExhausted: true, syncDone: true };
+}
+function saveNotifyPrefs(prefs: NotifyPrefs): void {
+  try { localStorage.setItem(NOTIFY_PREFS_KEY, JSON.stringify(prefs)); } catch { /* ignore */ }
+}
+
+/** 应用内轻提示（复用 wx-top-toast 样式；后端 notice 不动，互不干扰）。 */
+let localToastTimer: number | undefined;
+function showLocalTopToast(text: string): void {
+  const old = document.querySelector("#yiwei-local-toast");
+  old?.remove();
+  if (localToastTimer !== undefined) window.clearTimeout(localToastTimer);
+  const el = document.createElement("div");
+  el.id = "yiwei-local-toast";
+  el.className = "wx-top-toast is-info";
+  el.setAttribute("role", "status");
+  el.setAttribute("aria-live", "polite");
+  el.innerHTML = `<span class="wx-top-toast-dot" aria-hidden="true"></span><span class="wx-top-toast-text"></span>`;
+  const textEl = el.querySelector(".wx-top-toast-text");
+  if (textEl) textEl.textContent = text;
+  el.addEventListener("click", () => el.remove());
+  document.body.appendChild(el);
+  localToastTimer = window.setTimeout(() => el.remove(), 8000);
+}
+
+/* ================= #66：上次备份时间（本机记录） ================= */
+const LAST_BACKUP_KEY = "yiwei_last_backup_at_v1";
+function getLastBackupAtMs(): number | null {
+  try {
+    const raw = localStorage.getItem(LAST_BACKUP_KEY);
+    const ms = raw ? Number(raw) : NaN;
+    return Number.isFinite(ms) && ms > 0 ? ms : null;
+  } catch { return null; }
+}
+function markBackupDone(now = Date.now()): void {
+  try { localStorage.setItem(LAST_BACKUP_KEY, String(now)); } catch { /* ignore */ }
+}
+function formatBackupAgo(ms: number): string {
+  const diff = Date.now() - ms;
+  if (diff < 3600 * 1000) return t("刚刚");
+  if (diff < 24 * 3600 * 1000) return t("{0} 小时前", Math.floor(diff / 3600000));
+  return t("{0} 天前", Math.floor(diff / 86400000));
+}
+function renderLastBackupHtml(): string {
+  const last = getLastBackupAtMs();
+  if (!last) return `<div class="modal-hint">${tHtml("还没有备份记录")}</div>`;
+  const days = Math.floor((Date.now() - last) / 86400000);
+  return `<div class="modal-hint">${tHtml("上次备份：{0}", formatBackupAgo(last))}${days >= 30 ? ` · ${tHtml("已超 30 天未备份，建议尽快备份一次")}` : ""}</div>`;
+}
+
+/* ================= #97：备份口令强度条 ================= */
+function renderPassphraseStrengthHtml(pass: string, meterId: string): string {
+  const { score, label, hint } = scorePassphraseStrength(pass);
+  const segs = [0, 1, 2, 3]
+    .map((i) => `<span class="yiwei-pass-seg${i < score ? " on" : ""}"></span>`)
+    .join("");
+  return `<div id="${meterId}" class="yiwei-pass-strength" role="status"><span class="yiwei-pass-segs">${segs}</span><span>${escapeHtml(label)}${pass ? ` · ${escapeHtml(hint)}` : ""}</span></div>`;
+}
+
+/** #74：同步完成提醒（按事件开关，默认开）。 */
+function noteSyncDone(): void {
+  if (loadNotifyPrefs().syncDone) showLocalTopToast(t("同步完成"));
+}
+
+/* ================= #82：后端错误原文 → 中文可读文案 ================= */
+function friendlyBackendError(raw: string | null | undefined): string {
+  if (raw == null) return "";
+  const s = String(raw).trim();
+  if (!s) return "";
+  const lower = s.toLowerCase();
+  const rules: Array<[RegExp, string]> = [
+    [/timed?\s?out|超时|deadline/i, "请求超时：网络或服务端响应太慢，稍后重试。"],
+    [/401|unauthorized|invalid token|token expired|token invalid|未授权/, "登录态已失效：请重新登录该账号。"],
+    [/403|forbidden|受限|封锁|拦截/, "请求被服务端拒绝：该账号或网络可能受限，换号或稍后再试。"],
+    [/429|too many requests|限流|rate limit/, "请求太频繁被限流：等一会儿再试，不要连续点。"],
+    [/network|fetch failed|failed to fetch|econnrefused|enotfound|dns|网络/, "网络不通：检查网络或代理后重试。"],
+    [/quota|额度|exhausted|insufficient/, "额度已用完：等重置或切换有额度的账号。"],
+    [/not found|404/, "找不到目标：可能已被删除，刷新后重试。"],
+    [/500|502|503|504|internal error|bad gateway|service unavailable/, "服务端出错：稍后重试。"],
+    [/cancel|abort|取消/, "操作已取消。"],
+  ];
+  for (const [re, text] of rules) {
+    if (re.test(lower) || re.test(s)) return t(text);
+  }
+  return tBackend(s);
+}
+
+/* ================= #60：群聊成员必选/排除偏好（本机） ================= */
+type GroupMemberPref = "required" | "excluded";
+const GROUP_MEMBER_PREFS_KEY = "yiwei_group_member_prefs_v1";
+function memberPrefKey(key: AccountKey): string {
+  return `${key.providerId}:${key.uuid}`;
+}
+function loadGroupMemberPrefs(): Record<string, Record<string, GroupMemberPref>> {
+  try {
+    const raw = localStorage.getItem(GROUP_MEMBER_PREFS_KEY);
+    const parsed = raw ? (JSON.parse(raw) as Record<string, Record<string, GroupMemberPref>>) : {};
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch { return {}; }
+}
+function getGroupMemberPref(groupId: string, key: AccountKey): GroupMemberPref | undefined {
+  return loadGroupMemberPrefs()[groupId]?.[memberPrefKey(key)];
+}
+function setGroupMemberPref(groupId: string, key: AccountKey, pref: GroupMemberPref | undefined): void {
+  try {
+    const all = loadGroupMemberPrefs();
+    const groupPrefs = { ...(all[groupId] ?? {}) };
+    if (pref) groupPrefs[memberPrefKey(key)] = pref;
+    else delete groupPrefs[memberPrefKey(key)];
+    if (Object.keys(groupPrefs).length === 0) delete all[groupId];
+    else all[groupId] = groupPrefs;
+    localStorage.setItem(GROUP_MEMBER_PREFS_KEY, JSON.stringify(all));
+  } catch { /* ignore */ }
+}
+
+/* ================= #62：共享技能引用统计（本机） ================= */
+type SkillUsageStat = { count: number; lastUsedMs: number };
+const SKILL_USAGE_KEY = "yiwei_skill_usage_v1";
+function loadSkillUsage(): Record<string, SkillUsageStat> {
+  try {
+    const raw = localStorage.getItem(SKILL_USAGE_KEY);
+    const parsed = raw ? (JSON.parse(raw) as Record<string, SkillUsageStat>) : {};
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch { return {}; }
+}
+function recordSkillUsage(groupId: string, skillId: string): void {
+  try {
+    const all = loadSkillUsage();
+    const key = `${groupId}:${skillId}`;
+    const prev = all[key];
+    all[key] = { count: (prev?.count ?? 0) + 1, lastUsedMs: Date.now() };
+    localStorage.setItem(SKILL_USAGE_KEY, JSON.stringify(all));
+  } catch { /* ignore */ }
+}
+function skillUsageLine(groupId: string, skillId: string): string {
+  const stat = loadSkillUsage()[`${groupId}:${skillId}`];
+  if (!stat || stat.count === 0) return t("尚未在群聊发送中引用过；若长期不用可考虑删除");
+  return t("已引用 {0} 次 · 最后引用 {1}", stat.count, formatLocalDateTime(stat.lastUsedMs));
+}
+
+/* ================= #64：模板分类与最近使用（本机） ================= */
+type TemplateCategory = "写作" | "代码" | "翻译" | "其他";
+const TPL_CATEGORY_ORDER: TemplateCategory[] = ["写作", "代码", "翻译", "其他"];
+const TPL_CATEGORY_OVERRIDE_KEY = "yiwei_tpl_category_override_v1";
+const TPL_RECENT_KEY = "yiwei_tpl_recent_v1";
+function guessTemplateCategory(t: PromptTemplate): TemplateCategory {
+  const hay = `${t.shortcut} ${t.title} ${t.content}`.toLowerCase();
+  if (/翻译|translate|translation|英译|中译|译成/.test(hay)) return "翻译";
+  if (/代码|code|函数|bug|debug|重构|refactor|sql|正则|regex|编程|python|javascript|typescript/.test(hay)) return "代码";
+  if (/写作|总结|文章|润色|提纲|改写|扩写|文案|大纲|会议纪要|summary|rewrite/.test(hay)) return "写作";
+  return "其他";
+}
+function getTemplateCategoryOverride(id: string): TemplateCategory | undefined {
+  try {
+    const raw = localStorage.getItem(TPL_CATEGORY_OVERRIDE_KEY);
+    const parsed = raw ? (JSON.parse(raw) as Record<string, TemplateCategory>) : {};
+    const v = parsed?.[id];
+    return TPL_CATEGORY_ORDER.includes(v) ? v : undefined;
+  } catch { return undefined; }
+}
+function setTemplateCategoryOverride(id: string, cat: TemplateCategory | undefined): void {
+  try {
+    const raw = localStorage.getItem(TPL_CATEGORY_OVERRIDE_KEY);
+    const parsed = raw ? (JSON.parse(raw) as Record<string, TemplateCategory>) : {};
+    if (cat) parsed[id] = cat;
+    else delete parsed[id];
+    localStorage.setItem(TPL_CATEGORY_OVERRIDE_KEY, JSON.stringify(parsed));
+  } catch { /* ignore */ }
+}
+function getTemplateCategory(t: PromptTemplate): TemplateCategory {
+  return getTemplateCategoryOverride(t.id) ?? guessTemplateCategory(t);
+}
+function getRecentTemplateIds(): string[] {
+  try {
+    const raw = localStorage.getItem(TPL_RECENT_KEY);
+    const parsed = raw ? (JSON.parse(raw) as string[]) : [];
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch { return []; }
+}
+function recordTemplateUse(id: string): void {
+  try {
+    const next = [id, ...getRecentTemplateIds().filter((x) => x !== id)].slice(0, 10);
+    localStorage.setItem(TPL_RECENT_KEY, JSON.stringify(next));
+  } catch { /* ignore */ }
+}
+
+/* ================= #69：外部成员最后调用时间（本机追踪） ================= */
+const EXT_LAST_CALL_KEY = "yiwei_ext_last_call_v1";
+function getExtLastCall(id: string): number | null {
+  try {
+    const raw = localStorage.getItem(EXT_LAST_CALL_KEY);
+    const parsed = raw ? (JSON.parse(raw) as Record<string, number>) : {};
+    const ms = parsed?.[id];
+    return typeof ms === "number" && ms > 0 ? ms : null;
+  } catch { return null; }
+}
+function recordExtCall(id: string): void {
+  try {
+    const raw = localStorage.getItem(EXT_LAST_CALL_KEY);
+    const parsed = raw ? (JSON.parse(raw) as Record<string, number>) : {};
+    parsed[id] = Date.now();
+    localStorage.setItem(EXT_LAST_CALL_KEY, JSON.stringify(parsed));
+  } catch { /* ignore */ }
+}
+function extLastCallLine(id: string): string {
+  const last = getExtLastCall(id);
+  return last ? t("最后调用：{0}", formatLocalDateTime(last)) : t("状态未检测 · 尚未调用过");
+}
+
+/* ================= #70：代理池延迟快照（本机） ================= */
+type PoolLatencySnap = { minMs: number | null; ok: boolean; atMs: number; lastOkMs: number | null };
+const POOL_LATENCY_KEY = "yiwei_pool_latency_v1";
+function loadPoolLatencySnaps(): Record<string, PoolLatencySnap> {
+  try {
+    const raw = localStorage.getItem(POOL_LATENCY_KEY);
+    const parsed = raw ? (JSON.parse(raw) as Record<string, PoolLatencySnap>) : {};
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch { return {}; }
+}
+function recordPoolLatencySnap(poolId: string, results: Array<{ ok: boolean; latencyMs: number }>): void {
+  try {
+    const okLatencies = results.filter((r) => r.ok).map((r) => r.latencyMs);
+    const all = loadPoolLatencySnaps();
+    const prev = all[poolId];
+    const now = Date.now();
+    all[poolId] = {
+      minMs: okLatencies.length > 0 ? Math.min(...okLatencies) : null,
+      ok: okLatencies.length > 0,
+      atMs: now,
+      lastOkMs: okLatencies.length > 0 ? now : (prev?.lastOkMs ?? null),
+    };
+    localStorage.setItem(POOL_LATENCY_KEY, JSON.stringify(all));
+  } catch { /* ignore */ }
+}
+
+/* ================= #61：协作模式一句话说明 ================= */
+function workflowModeHint(mode: GroupWorkflowMode, hops: number): string {
+  switch (mode) {
+    case "review": return t("评审流：先出初稿，再互相评审，最后定稿");
+    case "a2a_relay": return t("接力：按顺序传递，每人接着上一个人继续（最多 {0} 跳）", hops);
+    case "commander": return t("指挥官：指挥官拆解任务并派活（最多 {0} 轮）", hops);
+    default: return t("并行：所有成员同时作答，适合头脑风暴");
+  }
+}
+
+/* ================= #80：群聊消息分页（每次多看 100 条） ================= */
+const GROUP_MSG_PAGE_SIZE = 100;
+const groupMessageVisibleCount: Record<string, number> = {};
+
+const HEALTH_DIGEST_KEY = "yiwei_health_digest_v1";
+/**
+ * #56：登录失效与 Cookie 将过期（<3 天）发汇总提醒，每天最多一条。
+ * 前端无独立系统通知命令，走应用内 toast；开关见 #74（设置 → 消息提醒）。
+ */
+function maybeShowHealthDigest(state: ManagerSnapshot): void {
+  const prefs = loadNotifyPrefs();
+  const alerts = checkAccountHealth(state.accounts).filter((h) => h.needsAction);
+  const relevant = alerts.filter((h) => (h.status === "offline" ? prefs.loginFailure : prefs.quotaExhausted));
+  if (relevant.length === 0) return;
+  const today = new Date().toDateString();
+  try {
+    if (localStorage.getItem(HEALTH_DIGEST_KEY) === today) return;
+    localStorage.setItem(HEALTH_DIGEST_KEY, today);
+  } catch { /* ignore */ }
+  const offline = relevant.filter((h) => h.status === "offline").length;
+  const expiring = relevant.length - offline;
+  const text =
+    offline > 0 && expiring > 0
+      ? t("账号提醒：{0} 个登录失效，{1} 个额度/Cookie 将过期，点「额度与登录态看板」查看", offline, expiring)
+      : offline > 0
+        ? t("账号提醒：{0} 个账号登录失效，点「额度与登录态看板」查看", offline)
+        : t("账号提醒：{0} 个账号额度/Cookie 将过期，点「额度与登录态看板」查看", expiring);
+  showLocalTopToast(text);
+}
+
+/* ================= #93：启动应用锁守门 =================
+   只用前端现有存储与命令：开关 + PIN 摘要在 localStorage（见 yiwei.ts），
+   生物识别走一次真实的 WebAuthn discoverable-credential 尝试（有已注册的
+   平台通行密钥才成功；失败/无密钥时回落 PIN，不把“检测到生物识别”当成已解锁）。
+   锁定时隐藏消息内容：render() 本身守门，未解锁不渲染任何快照内容。 */
+function showAppLockGate(): Promise<void> {
+  if (appLockUnlocked) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const gate = document.createElement("div");
+    gate.className = "yiwei-lock-gate";
+    gate.setAttribute("role", "dialog");
+    gate.setAttribute("aria-modal", "true");
+    gate.setAttribute("aria-label", t("应用锁"));
+    const hasPin = isAppLockPinSet();
+    const bioSupported = Boolean(window.PublicKeyCredential);
+    gate.innerHTML = `
+      <div class="yiwei-lock-card">
+        <div class="yiwei-lock-title">${tHtml("一维AI 已锁定")}</div>
+        <div class="yiwei-lock-sub">${
+          hasPin
+            ? tHtml("通过系统生物识别或 PIN 解锁后进入。锁定时不显示任何消息内容。")
+            : tHtml("首次启用应用锁：请先设置 6 位以上数字 PIN（以后启动时用它解锁）。")
+        }</div>
+        ${
+          hasPin
+            ? `<input id="yiwei-lock-pin" class="yiwei-lock-pin" type="password" inputmode="numeric" autocomplete="off" maxlength="12" placeholder="••••••" aria-label="${tHtml("解锁 PIN")}" />`
+            : `<input id="yiwei-lock-pin" class="yiwei-lock-pin" type="password" inputmode="numeric" autocomplete="new-password" maxlength="12" placeholder="••••••" aria-label="${tHtml("设置 PIN（至少 6 位数字）")}" />
+               <input id="yiwei-lock-pin-confirm" class="yiwei-lock-pin" type="password" inputmode="numeric" autocomplete="new-password" maxlength="12" placeholder="••••••" aria-label="${tHtml("再次输入 PIN")}" style="margin-top:8px;" />`
+        }
+        <div id="yiwei-lock-err" class="yiwei-lock-err" role="alert"></div>
+        <div class="yiwei-lock-actions">
+          ${bioSupported && hasPin ? `<button id="yiwei-lock-bio-btn" class="btn" type="button">${tHtml("指纹 / 面容解锁")}</button>` : ""}
+          <button id="yiwei-lock-submit-btn" class="btn primary" type="button">${hasPin ? tHtml("解锁") : tHtml("设置并进入")}</button>
+        </div>
+        ${hasPin ? `<button id="yiwei-lock-forgot-btn" class="yiwei-lock-forgot" type="button">${tHtml("忘记 PIN？")}</button>` : ""}
+      </div>
+    `;
+    document.body.appendChild(gate);
+    const errEl = gate.querySelector<HTMLElement>("#yiwei-lock-err");
+    const pinEl = gate.querySelector<HTMLInputElement>("#yiwei-lock-pin");
+    const confirmEl = gate.querySelector<HTMLInputElement>("#yiwei-lock-pin-confirm");
+    const submitBtn = gate.querySelector<HTMLButtonElement>("#yiwei-lock-submit-btn");
+    const bioBtn = gate.querySelector<HTMLButtonElement>("#yiwei-lock-bio-btn");
+    let lockTimer: number | undefined;
+    let done = false;
+    const setErr = (msg: string) => { if (errEl) errEl.textContent = msg; };
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (lockTimer !== undefined) window.clearTimeout(lockTimer);
+      resetAppLockFailures();
+      appLockUnlocked = true;
+      gate.remove();
+      resolve();
+    };
+    const refreshLockState = (): boolean => {
+      const remain = appLockRemainingLockSeconds();
+      if (remain > 0) {
+        setErr(t("PIN 连错已锁定，请 {0} 秒后再试", remain));
+        if (pinEl) pinEl.disabled = true;
+        if (submitBtn) submitBtn.disabled = true;
+        lockTimer = window.setTimeout(() => {
+          if (pinEl) pinEl.disabled = false;
+          if (submitBtn) submitBtn.disabled = false;
+          setErr("");
+          pinEl?.focus();
+        }, remain * 1000);
+        return true;
+      }
+      return false;
+    };
+    const submitPin = async () => {
+      if (refreshLockState()) return;
+      const pin = (pinEl?.value ?? "").trim();
+      if (!hasPin) {
+        const confirm = (confirmEl?.value ?? "").trim();
+        if (pin.length < APP_LOCK_PIN_MIN_LENGTH || !/^\d+$/.test(pin)) {
+          setErr(t("PIN 至少 {0} 位数字", APP_LOCK_PIN_MIN_LENGTH));
+          return;
+        }
+        if (pin !== confirm) {
+          setErr(t("两次输入的 PIN 不一致"));
+          return;
+        }
+        try {
+          await setAppLockPin(pin);
+          finish();
+        } catch (e) {
+          setErr(e instanceof Error ? e.message : t("设置失败，请重试"));
+        }
+        return;
+      }
+      if (!pin) { setErr(t("请输入 PIN")); return; }
+      const ok = await verifyAppLockPin(pin);
+      if (ok) { finish(); return; }
+      const st = recordAppLockFailure();
+      if (st.lockedUntilMs > Date.now()) {
+        refreshLockState();
+      } else {
+        setErr(t("PIN 错误，还可尝试 {0} 次", Math.max(0, APP_LOCK_MAX_FAILURES - st.count)));
+        if (pinEl) { pinEl.value = ""; pinEl.focus(); }
+      }
+    };
+    submitBtn?.addEventListener("click", () => { void submitPin(); });
+    pinEl?.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") { ev.preventDefault(); void submitPin(); }
+    });
+    confirmEl?.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") { ev.preventDefault(); void submitPin(); }
+    });
+    bioBtn?.addEventListener("click", async () => {
+      setErr("");
+      try {
+        const challenge = new Uint8Array(32);
+        window.crypto.getRandomValues(challenge);
+        const cred = await navigator.credentials.get({
+          publicKey: {
+            challenge,
+            rpId: window.location.hostname,
+            allowCredentials: [],
+            userVerification: "required",
+            timeout: 60000,
+          },
+        });
+        if (cred) finish();
+        else setErr(t("未完成生物识别，请用 PIN 解锁"));
+      } catch {
+        setErr(t("未完成生物识别，请用 PIN 解锁"));
+      }
+    });
+    // 忘记 PIN 恢复：应用锁只是本机守门、不是加密，忘 PIN 不能永久锁死 App。
+    // 两步确认：先说明后果，再点一次才清除 PIN 并关闭应用锁（数据不受影响）。
+    const forgotBtn = gate.querySelector<HTMLButtonElement>("#yiwei-lock-forgot-btn");
+    let forgotArmed = false;
+    forgotBtn?.addEventListener("click", () => {
+      if (!forgotArmed) {
+        forgotArmed = true;
+        setErr(t("清除应用锁后可直接进入 App；本机账号与数据不受影响，但应用锁将关闭，之后需在设置里重新开启。再点一次确认清除。"));
+        forgotBtn.textContent = t("确认清除应用锁并进入");
+        return;
+      }
+      clearAppLockPin();
+      setAppLockEnabled(false);
+      finish();
+    });
+    refreshLockState();
+    pinEl?.focus();
+  });
+}
+
 async function bootstrap(): Promise<void> {
   await listen<ManagerSnapshot>("manager-state-changed", (event) => {
     const prevSnapshot = snapshot;
@@ -18702,6 +19909,11 @@ async function bootstrap(): Promise<void> {
     syncViewModeFromSnapshot(snapshot);
     if (snapshot.activeAccount || !snapshot.switchingAccount) {
       optimisticSwitching = null;
+    }
+    // #75：高频额度/消息推送先走局部更新，patch 成功则跳过全量 render()。
+    if (tryPartialUpdate(nextSnapshot, prevSnapshot)) {
+      recordQuotaSnapshot(nextSnapshot.accounts);
+      return;
     }
     render();
     restoreScrollPosition();
@@ -19036,7 +20248,15 @@ async function bootstrap(): Promise<void> {
       window.setTimeout(handleRotateOrResize, 60);
     });
   }
+  // #93：启动时先过锁（指纹/PIN），通过后才进主界面；锁定时不闪出任何内容。
+  if (isAppLockEnabled()) {
+    await showAppLockGate();
+  }
   render();
+  // #55：记一次当日剩余额度采样（每天每账号 1 点，供 7 天曲线与用尽预估）。
+  recordQuotaSnapshot(snapshot.accounts);
+  // #56：登录失效 / Cookie 将过期每日汇总一条（应用内 toast）。
+  maybeShowHealthDigest(snapshot);
   syncDesktopLeftPaneWidthToBackend(true);
   scheduleDesktopLayoutSyncAfterZoom();
   let lastDesktopDrawerEligible = canShowDesktopDrawer();
@@ -19100,6 +20320,21 @@ async function bootstrap(): Promise<void> {
     const rel = ev.relatedTarget as HTMLElement | null;
     if (rel && strip.contains(rel)) return;
     hideQuotaHoverPopover();
+  });
+  document.addEventListener("click", (ev) => {
+    // #23：移动端点额度条直接进额度详情页（额度弹窗）；桌面端仍走悬停气泡。
+    if (!snapshot || !isMobilePlatform(snapshot.platform)) return;
+    if (modal.kind !== "none") return;
+    const strip = (ev.target as HTMLElement | null)?.closest<HTMLElement>(
+      "[data-quota-hover-provider][data-quota-hover-uuid]"
+    );
+    if (!strip) return;
+    void setModal({
+      kind: "dashboard",
+      providerFilter: dashboardProviderFilter,
+      statusFilter: dashboardStatusFilter,
+      refreshingAll: dashboardRefreshingAll,
+    });
   });
 
   window.addEventListener("online", () => {

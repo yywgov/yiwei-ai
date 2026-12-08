@@ -4,7 +4,8 @@
 // 本岛显示 computeQuotaOverview / checkAccountHealth 算出的真实值；
 // 原型里无真实数据源的“本周用量序列”改用各账号实时剩余额度条形（真实数据）。
 // 修正③：额度偏低用黄点（amber），与告警语义一致，不用绿点。
-// 安全语义：滑动确认阈值 92%；保险箱 PIN 为演示（任意 4 位，不校验、不保存）。
+// 安全语义：滑动确认阈值 92%；保险箱 PIN 为真 PIN（6 位以上数字，仅存 SHA-256 摘要，
+// 连错 5 次锁定 30 秒），与主界面应用锁共用同一份 PIN（yiwei.ts 的失败锁定 helper）。
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { GlassCard } from "../components/liquid-glass/glass-card";
 import { GlassBadge } from "../components/liquid-glass/glass-badge";
@@ -34,12 +35,20 @@ import { RangeSlider } from "../components/liquid-glass/controls/RangeSlider";
 import { setGlassTempo } from "../components/liquid-glass/engine";
 import {
   accountRemaining,
+  APP_LOCK_MAX_FAILURES,
+  APP_LOCK_PIN_MIN_LENGTH,
+  appLockRemainingLockSeconds,
   autoApproveCheck,
   checkAccountHealth,
   computeQuotaOverview,
   isAppLockEnabled,
+  isAppLockPinSet,
+  recordAppLockFailure,
+  resetAppLockFailures,
   setAppLockEnabled,
+  setAppLockPin,
   tryWebAuthnUnlock,
+  verifyAppLockPin,
   type YiweiHealth,
 } from "../yiwei";
 import type { AccountRecord } from "../types";
@@ -90,6 +99,26 @@ const ALWAYS_CONFIRM_ROWS: { action: string; label: string }[] = [
   { action: "delete_profile", label: "删除资料" },
   { action: "unbind", label: "解绑" },
 ];
+
+/** #66：上次备份时间（与主界面同步弹窗同一份本机记录 yiwei_last_backup_at_v1）。 */
+function lastBackupText(): string | null {
+  try {
+    const raw = localStorage.getItem("yiwei_last_backup_at_v1");
+    const ms = raw ? Number(raw) : NaN;
+    if (!Number.isFinite(ms) || ms <= 0) return null;
+    const diff = Date.now() - ms;
+    const days = Math.floor(diff / 86400000);
+    const ago =
+      diff < 3600 * 1000
+        ? "刚刚"
+        : diff < 86400000
+          ? `${Math.floor(diff / 3600000)} 小时前`
+          : `${days} 天前`;
+    return `上次备份：${ago}${days >= 30 ? "（已超 30 天未备份，建议尽快备份一次）" : ""}`;
+  } catch {
+    return null;
+  }
+}
 
 function cookieDaysLeft(acc: AccountRecord): number | null {
   if (typeof acc.cookieExpiresAtMs !== "number") return null;
@@ -358,6 +387,7 @@ export default function YiweiGlassApp({
   const [accounts, setAccounts] = useState<AccountRecord[]>(() => bridge.getAccounts());
   const [autoApprove, setAutoApprove] = useState<boolean>(() => bridge.getAutoApprove());
   const [refreshing, setRefreshing] = useState(false);
+  const [switchingBest, setSwitchingBest] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const mainRef = useRef<HTMLDivElement | null>(null);
   const webgl2 = useMemo(detectWebGL2, []);
@@ -406,6 +436,23 @@ export default function YiweiGlassApp({
     }
   };
 
+  // #73：切到最佳可用号（已登录账号中剩余额度最高），切完重读额度。
+  const switchBest = async () => {
+    setSwitchingBest(true);
+    try {
+      const ok = await bridge.switchToBestAccount();
+      if (ok) {
+        await refresh();
+        setNotice("已切到最佳可用号");
+      } else {
+        setAccounts(bridge.getAccounts());
+        setNotice("没有可用的已登录账号");
+      }
+    } finally {
+      setSwitchingBest(false);
+    }
+  };
+
   const rootStyle = {
     "--yg-blur": `${params.blur}px`,
     "--yg-sat": `${params.sat}%`,
@@ -441,9 +488,11 @@ export default function YiweiGlassApp({
               needAction={needAction}
               healthScore={healthScore}
               refreshing={refreshing}
+              switchingBest={switchingBest}
               radius={params.radius}
               blur={params.blur}
               onRefresh={refresh}
+              onSwitchBest={switchBest}
               onGotoAccounts={() => setPage("accounts")}
               onClose={onClose}
             />
@@ -518,9 +567,11 @@ function OverviewPage({
   needAction,
   healthScore,
   refreshing,
+  switchingBest,
   radius,
   blur,
   onRefresh,
+  onSwitchBest,
   onGotoAccounts,
   onClose,
 }: {
@@ -530,9 +581,11 @@ function OverviewPage({
   needAction: YiweiHealth[];
   healthScore: number | null;
   refreshing: boolean;
+  switchingBest: boolean;
   radius: number;
   blur: number;
   onRefresh: () => void;
+  onSwitchBest: () => void;
   onGotoAccounts: () => void;
   onClose: () => void;
 }) {
@@ -563,15 +616,24 @@ function OverviewPage({
       <GlassCard blur={blur} style={cardStyle} className="w-full p-4">
         <div className="flex items-center justify-between gap-2">
           <div className="text-[15px] font-semibold">额度总览</div>
-          <GlassButton
-            size="sm"
-            disabled={refreshing}
-            icon={refreshing ? <SpinnerIcon /> : undefined}
-            iconPosition="start"
-            onClick={onRefresh}
-          >
-            {refreshing ? "同步中…" : "刷新额度"}
-          </GlassButton>
+          <div className="flex items-center gap-2">
+            <GlassButton
+              size="sm"
+              disabled={refreshing || switchingBest || overview.authedAccounts === 0}
+              onClick={onSwitchBest}
+            >
+              {switchingBest ? "切换中…" : "切到最佳可用号"}
+            </GlassButton>
+            <GlassButton
+              size="sm"
+              disabled={refreshing}
+              icon={refreshing ? <SpinnerIcon /> : undefined}
+              iconPosition="start"
+              onClick={onRefresh}
+            >
+              {refreshing ? "同步中…" : "刷新额度"}
+            </GlassButton>
+          </div>
         </div>
         <>
           <div className="mt-3 grid grid-cols-2 gap-2 text-center min-[400px]:grid-cols-4">
@@ -649,6 +711,7 @@ function OverviewPage({
         <div className="flex flex-col gap-3">
           {accounts.map((acc) => {
             const rem = accountRemaining(acc);
+            const days = cookieDaysLeft(acc);
             return (
               <div key={acc.uuid}>
                 <div className="flex justify-between text-[13px]">
@@ -662,6 +725,23 @@ function OverviewPage({
                     className="h-full rounded-full bg-[#1C5A8C]"
                     style={{ width: `${rem ?? 0}%` }}
                   />
+                </div>
+                <div
+                  className={`mt-1 text-xs ${
+                    days !== null && days <= 3
+                      ? "text-amber-600 dark:text-amber-400"
+                      : "text-neutral-500 dark:text-neutral-400"
+                  }`}
+                >
+                  Cookie：
+                  {acc.authState !== "authenticated"
+                    ? "未登录"
+                    : days === null
+                      ? "有效期未知"
+                      : days < 0
+                        ? "已过期"
+                        : `剩余 ${days} 天`}
+                  {days !== null && days <= 3 && days >= 0 ? " · 建议尽快重登" : ""}
                 </div>
               </div>
             );
@@ -940,12 +1020,15 @@ function VaultPage({
   onExport: (passphrase: string) => Promise<{ filename: string; bytes: number }>;
 }) {
   const [pin, setPin] = useState("");
+  const [pinError, setPinError] = useState<string | null>(null);
+  const [pinSet, setPinSet] = useState<boolean>(() => isAppLockPinSet());
   const [unlocked, setUnlocked] = useState(false);
   const [lockOn, setLockOn] = useState<boolean>(() => isAppLockEnabled());
   const [webauthn, setWebauthn] = useState<string | null>(null);
   const [detecting, setDetecting] = useState(false);
   const [passphrase, setPassphrase] = useState("");
   const [lastBackup, setLastBackup] = useState<{ filename: string; bytes: number; at: string } | null>(null);
+  const lastBackupLine = lastBackupText();
   const [exportError, setExportError] = useState<string | null>(null);
   const cardStyle = { borderRadius: `${radius}px` } as CSSProperties;
 
@@ -955,17 +1038,22 @@ function VaultPage({
         <GlassCard blur={blur} style={cardStyle} className="w-full p-5">
           <div className="text-[15px] font-semibold">保险箱</div>
           <p className="mt-2 text-[13px] leading-relaxed text-neutral-600 dark:text-neutral-300">
-            演示 PIN：任意 4 位即可解锁，不校验、不保存、不联网。
+            {pinSet
+              ? `保险箱 PIN：${APP_LOCK_PIN_MIN_LENGTH} 位以上数字，仅存 SHA-256 摘要（不存明文、不联网）；连错 ${APP_LOCK_MAX_FAILURES} 次锁定 30 秒。`
+              : `首次设置：输入 ${APP_LOCK_PIN_MIN_LENGTH} 位以上数字 PIN（仅存 SHA-256 摘要，不存明文）；与主界面应用锁共用同一份 PIN。`}
           </p>
           <div className="mt-4">
             <GlassInput
               value={pin}
-              onValueChange={setPin}
+              onValueChange={(v) => {
+                setPin(v);
+                setPinError(null);
+              }}
               type="password"
               inputMode="numeric"
-              maxLength={4}
+              maxLength={12}
               className="w-full"
-              aria-label="保险箱演示 PIN"
+              aria-label="保险箱 PIN"
             />
           </div>
           <div className="mt-4">
@@ -973,14 +1061,44 @@ function VaultPage({
               size="md"
               className="w-full"
               onClick={() => {
-                if (pin.length === 4) setUnlocked(true);
+                void (async () => {
+                  const remain = appLockRemainingLockSeconds();
+                  if (remain > 0) {
+                    setPinError(`连错太多次，已锁定 ${remain} 秒`);
+                    return;
+                  }
+                  const v = pin.trim();
+                  if (!/^\d+$/.test(v) || v.length < APP_LOCK_PIN_MIN_LENGTH) {
+                    setPinError(`PIN 为 ${APP_LOCK_PIN_MIN_LENGTH} 位以上数字`);
+                    return;
+                  }
+                  if (!pinSet) {
+                    await setAppLockPin(v);
+                    setPinSet(true);
+                    setUnlocked(true);
+                    return;
+                  }
+                  const ok = await verifyAppLockPin(v);
+                  if (ok) {
+                    resetAppLockFailures();
+                    setUnlocked(true);
+                  } else {
+                    const st = recordAppLockFailure();
+                    if (st.lockedUntilMs > Date.now()) {
+                      setPinError(`连错 ${APP_LOCK_MAX_FAILURES} 次，已锁定 ${appLockRemainingLockSeconds()} 秒`);
+                    } else {
+                      setPinError(`PIN 不正确，还剩 ${APP_LOCK_MAX_FAILURES - st.count} 次机会`);
+                    }
+                  }
+                })();
               }}
             >
-              解锁
+              {pinSet ? "解锁" : "设置 PIN 并解锁"}
             </GlassButton>
           </div>
+          {pinError && <p className="mt-2 text-[13px] text-red-600">{pinError}</p>}
           <p className="mt-3 text-xs text-neutral-500 dark:text-neutral-400">
-            真实应用锁在解锁后设置；此处 PIN 只是原型演示语义。
+            主界面启动锁在设置里开启，通过后才进主界面；此处 PIN 与启动锁是同一份。
           </p>
         </GlassCard>
       </div>
@@ -1083,6 +1201,11 @@ function VaultPage({
             ? `最近导出：${lastBackup.at} · ${lastBackup.filename} · ${(lastBackup.bytes / 1024).toFixed(1)} KB`
             : "尚未在此导出过备份。"}
         </p>
+        {lastBackupLine && (
+          <p className="mt-1 text-[13px] leading-relaxed text-neutral-500 dark:text-neutral-400">
+            {lastBackupLine}
+          </p>
+        )}
       </GlassCard>
     </div>
   );

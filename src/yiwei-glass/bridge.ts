@@ -12,6 +12,8 @@ export interface YiweiGlassBridge {
   setAutoApprove: (v: boolean) => Promise<boolean>;
   /** 触发一次额度同步（trigger_quota_sync），返回是否成功。 */
   refreshQuota: () => Promise<boolean>;
+  /** 切到最佳可用号：已登录账号中剩余额度最高的那个（switch_account），无可用号返回 false。 */
+  switchToBestAccount: () => Promise<boolean>;
   /** 导出加密备份：export_sync_bundle 全量导出 + 浏览器下载，返回文件名与字节数。 */
   exportBackup: (passphrase: string) => Promise<{ filename: string; bytes: number }>;
 }
