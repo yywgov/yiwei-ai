@@ -5,7 +5,7 @@
 // 原型里无真实数据源的“本周用量序列”改用各账号实时剩余额度条形（真实数据）。
 // 修正③：额度偏低用黄点（amber），与告警语义一致，不用绿点。
 // 安全语义：滑动确认阈值 92%；保险箱 PIN 为演示（任意 4 位，不校验、不保存）。
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { GlassCard } from "../components/liquid-glass/glass-card";
 import { GlassBadge } from "../components/liquid-glass/glass-badge";
 import { GlassButton } from "../components/liquid-glass/glass-button";
@@ -101,6 +101,75 @@ function SectionTitle({ children }: { children: string }) {
     <div className="mt-5 mb-2 text-[13px] font-semibold text-neutral-700 dark:text-neutral-200">
       {children}
     </div>
+  );
+}
+
+/** 按钮加载中小 spinner（放 GlassButton 的 icon 插槽，sm 尺寸下 svg 为 14px）。 */
+function SpinnerIcon() {
+  return (
+    <svg className="animate-spin" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <circle cx="8" cy="8" r="6.5" stroke="currentColor" strokeOpacity="0.25" strokeWidth="2" />
+      <path d="M14.5 8a6.5 6.5 0 0 0-6.5-6.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+/** 空态统一规范（#13）：图标 + 一句话说明 + 一个操作按钮，不只留一行字。 */
+function YgEmptyState({
+  icon,
+  text,
+  actionLabel,
+  onAction,
+  blur,
+  radius,
+}: {
+  icon: ReactNode;
+  text: string;
+  actionLabel: string;
+  onAction: () => void;
+  blur: number;
+  radius: number;
+}) {
+  const cardStyle = { borderRadius: `${radius}px` } as CSSProperties;
+  return (
+    <GlassCard blur={blur} style={cardStyle} className="mt-3 w-full p-5 text-center">
+      <div className="flex justify-center text-neutral-400 dark:text-neutral-500" aria-hidden="true">
+        {icon}
+      </div>
+      <p className="mt-3 text-sm leading-relaxed text-neutral-600 dark:text-neutral-300">{text}</p>
+      <GlassButton size="sm" onClick={onAction} className="mt-4">
+        {actionLabel}
+      </GlassButton>
+    </GlassCard>
+  );
+}
+
+function EmptyQuotaIcon() {
+  return (
+    <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true">
+      <path d="M4 20V10" />
+      <path d="M10 20V4" />
+      <path d="M16 20v-7" />
+      <path d="M2 20h20" />
+    </svg>
+  );
+}
+
+function EmptyAccountsIcon() {
+  return (
+    <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true">
+      <circle cx="12" cy="8" r="3.5" />
+      <path d="M5 19.5c1.2-3.2 3.8-5 7-5s5.8 1.8 7 5" />
+    </svg>
+  );
+}
+
+function EmptySearchIcon() {
+  return (
+    <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true">
+      <circle cx="11" cy="11" r="6.5" />
+      <path d="M16 16l4.5 4.5" />
+    </svg>
   );
 }
 
@@ -386,6 +455,7 @@ export default function YiweiGlassApp({
               radius={params.radius}
               blur={params.blur}
               onRefresh={refresh}
+              onClose={onClose}
             />
           )}
           {page === "rules" && (
@@ -474,7 +544,10 @@ function OverviewPage({
     return (
       <div>
         <GlassCard blur={blur} style={cardStyle} className="w-full p-4">
-          <div className="text-[15px] font-semibold">额度总览</div>
+          <div className="text-neutral-400 dark:text-neutral-500" aria-hidden="true">
+            <EmptyQuotaIcon />
+          </div>
+          <div className="mt-3 text-[15px] font-semibold">额度总览</div>
           <p className="mt-3 text-sm leading-relaxed text-neutral-600 dark:text-neutral-300">
             还没有账号。先添加一个 Muse 或 Hark 账号，额度、健康分和登录态都会出现在这里。
           </p>
@@ -490,28 +563,34 @@ function OverviewPage({
       <GlassCard blur={blur} style={cardStyle} className="w-full p-4">
         <div className="flex items-center justify-between gap-2">
           <div className="text-[15px] font-semibold">额度总览</div>
-          <GlassButton size="sm" onClick={onRefresh}>
+          <GlassButton
+            size="sm"
+            disabled={refreshing}
+            icon={refreshing ? <SpinnerIcon /> : undefined}
+            iconPosition="start"
+            onClick={onRefresh}
+          >
             {refreshing ? "同步中…" : "刷新额度"}
           </GlassButton>
         </div>
         <>
-          <div className="mt-3 grid grid-cols-4 gap-2 text-center">
+          <div className="mt-3 grid grid-cols-2 gap-2 text-center min-[400px]:grid-cols-4">
               <div>
-                <div className="text-lg font-semibold">
+                <div className="text-xl font-semibold min-[400px]:text-lg">
                   {overview.authedAccounts}/{overview.totalAccounts}
                 </div>
                 <div className="text-xs text-neutral-500 dark:text-neutral-400">已登录</div>
               </div>
               <div>
-                <div className="text-lg font-semibold">{avg}</div>
+                <div className="text-xl font-semibold min-[400px]:text-lg">{avg}</div>
                 <div className="text-xs text-neutral-500 dark:text-neutral-400">平均剩余</div>
               </div>
               <div>
-                <div className="text-lg font-semibold">{overview.criticalAccounts}</div>
+                <div className="text-xl font-semibold min-[400px]:text-lg">{overview.criticalAccounts}</div>
                 <div className="text-xs text-neutral-500 dark:text-neutral-400">已用尽</div>
               </div>
               <div>
-                <div className="text-lg font-semibold">{overview.lowAccounts}</div>
+                <div className="text-xl font-semibold min-[400px]:text-lg">{overview.lowAccounts}</div>
                 <div className="text-xs text-neutral-500 dark:text-neutral-400">偏低</div>
               </div>
             </div>
@@ -602,16 +681,18 @@ function AccountsPage({
   radius,
   blur,
   onRefresh,
+  onClose,
 }: {
   accounts: AccountRecord[];
   refreshing: boolean;
   radius: number;
   blur: number;
   onRefresh: () => void;
+  onClose: () => void;
 }) {
   const [query, setQuery] = useState("");
+  const [searchKey, setSearchKey] = useState(0);
   const [open, setOpen] = useState<string[]>([]);
-  const cardStyle = { borderRadius: `${radius}px` } as CSSProperties;
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return accounts;
@@ -625,6 +706,7 @@ function AccountsPage({
   return (
     <div>
       <GlassSearch
+        key={searchKey}
         label="搜索账号"
         placeholder="搜索账号别名或服务商"
         className="w-full"
@@ -652,17 +734,41 @@ function AccountsPage({
         <span className="text-[13px] text-neutral-600 dark:text-neutral-300">
           共 {filtered.length} 个账号
         </span>
-        <GlassButton size="sm" onClick={onRefresh}>
+        <GlassButton
+          size="sm"
+          disabled={refreshing}
+          icon={refreshing ? <SpinnerIcon /> : undefined}
+          iconPosition="start"
+          onClick={onRefresh}
+        >
           {refreshing ? "同步中…" : "刷新额度"}
         </GlassButton>
       </div>
 
       {filtered.length === 0 ? (
-        <GlassCard blur={blur} style={cardStyle} className="mt-3 w-full p-4">
-          <p className="text-sm text-neutral-600 dark:text-neutral-300">
-            {accounts.length === 0 ? "还没有账号，先在主界面添加。" : "没有匹配的账号。"}
-          </p>
-        </GlassCard>
+        accounts.length === 0 ? (
+          <YgEmptyState
+            icon={<EmptyAccountsIcon />}
+            text="还没有账号，先在主界面添加一个 Muse 或 Hark 账号。"
+            actionLabel="返回主界面去添加"
+            onAction={onClose}
+            blur={blur}
+            radius={radius}
+          />
+        ) : (
+          <YgEmptyState
+            icon={<EmptySearchIcon />}
+            text={`没有匹配“${query.trim()}”的账号，换个关键词试试。`}
+            actionLabel="清除搜索"
+            onAction={() => {
+              setQuery("");
+              // GlassSearch 内部非受控，key 重挂载才能真正清空输入框
+              setSearchKey((k) => k + 1);
+            }}
+            blur={blur}
+            radius={radius}
+          />
+        )
       ) : (
         <GlassAccordion
           className="mt-3"
@@ -837,6 +943,7 @@ function VaultPage({
   const [unlocked, setUnlocked] = useState(false);
   const [lockOn, setLockOn] = useState<boolean>(() => isAppLockEnabled());
   const [webauthn, setWebauthn] = useState<string | null>(null);
+  const [detecting, setDetecting] = useState(false);
   const [passphrase, setPassphrase] = useState("");
   const [lastBackup, setLastBackup] = useState<{ filename: string; bytes: number; at: string } | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
@@ -900,16 +1007,24 @@ function VaultPage({
         <div className="mt-3 flex items-center gap-2">
           <GlassButton
             size="sm"
+            disabled={detecting}
+            icon={detecting ? <SpinnerIcon /> : undefined}
+            iconPosition="start"
             onClick={async () => {
-              const ok = await tryWebAuthnUnlock();
-              setWebauthn(
-                ok
-                  ? "本设备支持平台生物识别（WebAuthn 可用）"
-                  : "本设备未检测到平台生物识别，将走 PIN 兜底",
-              );
+              setDetecting(true);
+              try {
+                const ok = await tryWebAuthnUnlock();
+                setWebauthn(
+                  ok
+                    ? "本设备支持平台生物识别（WebAuthn 可用）"
+                    : "本设备未检测到平台生物识别，将走 PIN 兜底",
+                );
+              } finally {
+                setDetecting(false);
+              }
             }}
           >
-            检测生物识别
+            {detecting ? "检测中…" : "检测生物识别"}
           </GlassButton>
           <GlassButton size="sm" onClick={() => setUnlocked(false)}>
             锁定
@@ -1071,7 +1186,7 @@ function SettingsPage({
             checked={params.reducedMotion}
             onChange={(v) => set({ reducedMotion: v })}
             label="减动效"
-            description="只关本岛 CSS 动效；引擎弹簧跟随系统减动效设置"
+            description="与系统减动效设置取并集：任一开启即关本岛全部 CSS 动效；引擎弹簧跟随系统减动效设置"
           />
         </div>
         <div className="mt-4">

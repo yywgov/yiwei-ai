@@ -72,13 +72,34 @@
   }
 }
 
+/* 减动效（#91）：岛内手动开关（data-reduced-motion）与系统
+   prefers-reduced-motion 取并集——任一开启即关本岛全部 CSS 动效。
+   .yg-page-enter 另有专属规则（直接 animation: none），其余一律用
+   0.01ms 兜底（不用 animation: none，避免打断显隐切换的过渡）。
+   引擎弹簧动效由 engine.ts 的 matchMedia 检查负责，不在此改。 */
 @media (prefers-reduced-motion: reduce) {
+  .yg-root *:not(.yg-page-enter),
+  .yg-root *:not(.yg-page-enter)::before,
+  .yg-root *:not(.yg-page-enter)::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
   .yg-page-enter {
     animation: none;
   }
 }
 
-/* 设置页手动减动效开关：只关本岛 CSS 动效；引擎弹簧跟随系统减动效设置 */
+/* 设置页手动减动效开关：与系统设置取并集，规则同上 */
+.yg-root[data-reduced-motion="1"] *:not(.yg-page-enter),
+.yg-root[data-reduced-motion="1"] *:not(.yg-page-enter)::before,
+.yg-root[data-reduced-motion="1"] *:not(.yg-page-enter)::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
 .yg-root[data-reduced-motion="1"] .yg-page-enter {
   animation: none;
 }
