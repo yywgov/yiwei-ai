@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manual APK build for yiwei-ai v0.1.0 (no Gradle: the sandbox blocks Java loopback TCP,
+"""Manual APK build for yiwei-ai v0.2.0 (no Gradle: the sandbox blocks Java loopback TCP,
 which the Gradle daemon needs). Uses aapt2 + kotlinc + d8 + zipalign + apksigner directly.
 """
 import os, re, shutil, subprocess, sys, zipfile
@@ -58,8 +58,8 @@ NOTIF = os.path.join(_cargo_registry_dir("tauri-plugin-notification-"),
 
 OUT = os.path.join(MB, "out")
 APP_ID = "me.yiwei.ai"
-VERSION_CODE = 1000
-VERSION_NAME = "0.1.0"
+VERSION_CODE = 1001
+VERSION_NAME = "0.2.0"
 
 ANDROID_NS = "http://schemas.android.com/apk/res/android"
 TOOLS_NS = "http://schemas.android.com/tools"
@@ -320,8 +320,8 @@ def write_buildconfigs(gen_r):
                 '  public static final boolean DEBUG = true;\n'
                 '  public static final String APPLICATION_ID = "me.yiwei.ai";\n'
                 '  public static final String BUILD_TYPE = "debug";\n'
-                '  public static final int VERSION_CODE = 1000;\n'
-                '  public static final String VERSION_NAME = "0.1.0";\n}\n')
+                '  public static final int VERSION_CODE = 1001;\n'
+                '  public static final String VERSION_NAME = "0.2.0";\n}\n')
     # tauri-api BuildConfig
     d2 = os.path.join(gen_r, "app", "tauri")
     os.makedirs(d2, exist_ok=True)

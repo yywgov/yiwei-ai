@@ -4,7 +4,7 @@
 # arboard、open、reqwest-desktop 等）。Android 构建只用 mobile 分支。
 [package]
 name = "yiwei-ai"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.85"
 

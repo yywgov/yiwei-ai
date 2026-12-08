@@ -1874,7 +1874,7 @@ function getDesktopLeftPaneWidth(): number {
 }
 
 /** #67：当前版本号（与 package.json / src-tauri/tauri.conf.json 的 version 同步，提版本见打磨流程）。 */
-const APP_VERSION = "0.1.0";
+const APP_VERSION = "0.2.0";
 
 /** #92：是否跟随系统字体大小（默认开；关掉则只用 App 内滑杆）。 */
 const FOLLOW_SYSTEM_FONT_KEY = "yiwei_follow_system_font_v1";
