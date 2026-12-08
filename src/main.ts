@@ -108,6 +108,7 @@ type AccountDraft = {
   proxyRotating?: boolean;
   proxyTestResult?: ProxyTestResult | null;
   confirmClear?: boolean;
+  confirmLogout?: boolean;
   lightweightChat?: boolean;
 };
 
@@ -2738,18 +2739,20 @@ try {
 }
 
 // #33 消息长按菜单当前目标
-let msgContextMenu: { msgId: string; groupId: string | null; role: string; text: string; senderName: string } | null = null;
+let msgContextMenu: { msgId: string; groupId: string | null; providerId: string | null; accountUuid: string | null; role: string; text: string; senderName: string } | null = null;
+// #33 删除二次确认：菜单内两步——先点“删除”变“确认删除？”，再点才删本机副本
+let msgDeleteArmed = false;
 function findMessageById(
   state: ManagerSnapshot,
   msgId: string
-): { groupId: string | null; role: string; text: string; senderName: string } | null {
+): { groupId: string | null; providerId: string | null; accountUuid: string | null; role: string; text: string; senderName: string } | null {
   for (const g of state.groupChats) {
     const m = g.messages.find((x) => x.id === msgId);
-    if (m) return { groupId: g.id, role: m.role, text: m.content, senderName: m.senderName || "" };
+    if (m) return { groupId: g.id, providerId: null, accountUuid: null, role: m.role, text: m.content, senderName: m.senderName || "" };
   }
   for (const c of state.cueDirectChats ?? []) {
     const m = c.messages.find((x) => x.id === msgId);
-    if (m) return { groupId: null, role: m.role, text: m.content, senderName: "" };
+    if (m) return { groupId: null, providerId: c.providerId ?? "cue", accountUuid: c.accountUuid, role: m.role, text: m.content, senderName: "" };
   }
   return null;
 }
@@ -2762,6 +2765,7 @@ function renderMsgContextMenuHtml(): string {
       <button class="mob-row-menu-item" data-msg-menu-act="copy" type="button">${tHtml("复制")}</button>
       <button class="mob-row-menu-item" data-msg-menu-act="quote" type="button">${tHtml("引用")}</button>
       ${cur.groupId ? `<button class="mob-row-menu-item" data-msg-menu-act="pin" type="button">${tHtml("沉淀到共享上下文")}</button>` : ""}
+      <button class="mob-row-menu-item danger" data-msg-menu-act="delete" type="button">${msgDeleteArmed ? tHtml("确认删除？") : tHtml("删除")}</button>
       <button class="mob-row-menu-item" data-msg-menu-close="1" type="button">${tHtml("取消")}</button>
     </div>`;
 }
@@ -6660,8 +6664,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           ${!creating && currentAcc ? `
           <div class="danger-zone">
             <div class="danger-zone-title">${tHtml("危险区")}</div>
-            <div class="danger-zone-desc">${tHtml("以下操作不可恢复，操作前请确认。")}</div>
+            <div class="danger-zone-desc">${tHtml("登出后可重新登录；清空登录缓存与移除账号不可恢复，操作前请确认。")}</div>
             <div class="danger-zone-actions">
+              <button id="modal-logout-btn" class="btn danger-outline" type="button" ${saving ? "disabled" : ""}>${modal.confirmLogout ? t("确认登出？") : t("登出")}</button>
               <button id="modal-clear-data-btn" class="btn danger-outline" type="button" ${saving ? "disabled" : ""}>${modal.confirmClear ? t("确认清空？") : t("清空登录缓存")}</button>
               <button class="btn danger-outline" data-provider-id="${escapeHtml(currentAcc.providerId)}" data-remove-uuid="${escapeHtml(currentAcc.uuid)}" type="button" ${saving ? "disabled" : ""}>${tHtml("移除账号")}</button>
             </div>
@@ -17125,6 +17130,36 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   });
 
+  // #58：通用登出（只清本机登录态，不动云端账号与远端历史；可重新登录）
+  document.querySelector("#modal-logout-btn")?.addEventListener("click", async () => {
+    const currentModal = modal;
+    if (currentModal.kind !== "rename" || currentModal.saving) return;
+    if (!currentModal.confirmLogout) {
+      currentModal.confirmLogout = true;
+      render();
+      return;
+    }
+    currentModal.error = undefined;
+    currentModal.saving = true;
+    render();
+    let ok = false;
+    try {
+      ok = await callCommand("logout_account", {
+        providerId: currentModal.account.providerId,
+        uuid: currentModal.account.uuid,
+      });
+    } finally {
+      currentModal.saving = false;
+      if (modal === currentModal && !ok) {
+        currentModal.confirmLogout = false;
+        render();
+      }
+    }
+    if (ok && modal === currentModal) {
+      await setModal({ kind: "none" });
+    }
+  });
+
   document.querySelector<HTMLInputElement>("#modal-tray-checkbox")?.addEventListener("change", (ev) => {
     if (modal.kind === "settings") {
       modal.minimizeToTray = (ev.currentTarget as HTMLInputElement).checked;
@@ -18361,7 +18396,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const openMsgMenu = () => {
       const found = findMessageById(state, el.dataset.msgId ?? "");
       if (found && found.text.trim()) {
-        msgContextMenu = { msgId: el.dataset.msgId ?? "", groupId: found.groupId, role: found.role, text: found.text, senderName: found.senderName };
+        msgContextMenu = { msgId: el.dataset.msgId ?? "", groupId: found.groupId, providerId: found.providerId, accountUuid: found.accountUuid, role: found.role, text: found.text, senderName: found.senderName };
+        msgDeleteArmed = false;
         render();
       }
     };
@@ -18379,8 +18415,26 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     btn.addEventListener("click", async () => {
       const act = btn.dataset.msgMenuAct;
       const cur = msgContextMenu;
-      msgContextMenu = null;
       if (!act || !cur) return;
+      if (act === "delete") {
+        // #33：删本机副本（远端不受影响），菜单内两步确认
+        if (!msgDeleteArmed) {
+          msgDeleteArmed = true;
+          render();
+          return;
+        }
+        msgDeleteArmed = false;
+        msgContextMenu = null;
+        if (cur.groupId) {
+          await callCommand("delete_group_message", { groupId: cur.groupId, msgId: cur.msgId });
+        } else if (cur.providerId && cur.accountUuid) {
+          await callCommand("delete_direct_message", { providerId: cur.providerId, uuid: cur.accountUuid, msgId: cur.msgId });
+        }
+        render();
+        return;
+      }
+      msgContextMenu = null;
+      msgDeleteArmed = false;
       if (act === "copy") {
         try {
           await navigator.clipboard.writeText(cur.text);
@@ -18411,6 +18465,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelectorAll<HTMLElement>("[data-msg-menu-close]").forEach((el) => {
     el.addEventListener("click", () => {
       msgContextMenu = null;
+      msgDeleteArmed = false;
       render();
     });
   });
