@@ -350,13 +350,6 @@ export default function YiweiGlassApp({
       style={rootStyle}
       data-reduced-motion={params.reducedMotion ? "1" : undefined}
     >
-      <div className="yg-backdrop" aria-hidden="true">
-        <i />
-        <i />
-        <i />
-        <i />
-      </div>
-
       <header className="yg-header">
         <div>
           <div className="text-[17px] font-semibold leading-tight">一维玻璃</div>
@@ -383,6 +376,7 @@ export default function YiweiGlassApp({
               blur={params.blur}
               onRefresh={refresh}
               onGotoAccounts={() => setPage("accounts")}
+              onClose={onClose}
             />
           )}
           {page === "accounts" && (
@@ -458,6 +452,7 @@ function OverviewPage({
   blur,
   onRefresh,
   onGotoAccounts,
+  onClose,
 }: {
   accounts: AccountRecord[];
   overview: ReturnType<typeof computeQuotaOverview>;
@@ -469,9 +464,27 @@ function OverviewPage({
   blur: number;
   onRefresh: () => void;
   onGotoAccounts: () => void;
+  onClose: () => void;
 }) {
   const avg = overview.avgRemainingPercent === null ? "—" : `${overview.avgRemainingPercent}%`;
   const cardStyle = { borderRadius: `${radius}px` } as CSSProperties;
+  // 0 账号空态（2026-12-08 真机反馈）：只留一张引导卡，不留大面积空白，
+  // 也不再重复出现三张“暂无账号”卡片。
+  if (accounts.length === 0) {
+    return (
+      <div>
+        <GlassCard blur={blur} style={cardStyle} className="w-full p-4">
+          <div className="text-[15px] font-semibold">额度总览</div>
+          <p className="mt-3 text-sm leading-relaxed text-neutral-600 dark:text-neutral-300">
+            还没有账号。先添加一个 Muse 或 Hark 账号，额度、健康分和登录态都会出现在这里。
+          </p>
+          <GlassButton size="sm" onClick={onClose} className="mt-3">
+            返回主界面去添加
+          </GlassButton>
+        </GlassCard>
+      </div>
+    );
+  }
   return (
     <div>
       <GlassCard blur={blur} style={cardStyle} className="w-full p-4">
@@ -481,13 +494,8 @@ function OverviewPage({
             {refreshing ? "同步中…" : "刷新额度"}
           </GlassButton>
         </div>
-        {accounts.length === 0 ? (
-          <p className="mt-3 text-sm leading-relaxed text-neutral-600 dark:text-neutral-300">
-            还没有账号，先在主界面添加一个 Muse 或 Hark 账号。
-          </p>
-        ) : (
-          <>
-            <div className="mt-3 grid grid-cols-4 gap-2 text-center">
+        <>
+          <div className="mt-3 grid grid-cols-4 gap-2 text-center">
               <div>
                 <div className="text-lg font-semibold">
                   {overview.authedAccounts}/{overview.totalAccounts}
@@ -532,7 +540,6 @@ function OverviewPage({
               <div className="mt-3 text-[13px]">✓ 全部账号状态正常</div>
             )}
           </>
-        )}
       </GlassCard>
 
       <SectionTitle>健康分</SectionTitle>
@@ -542,11 +549,9 @@ function OverviewPage({
           <div className="text-[13px] leading-relaxed text-neutral-600 dark:text-neutral-300">
             一维健康分 · 本地计算
             <br />
-            {accounts.length === 0
-              ? "添加账号后开始计分"
-              : `共 ${accounts.length} 个账号 · 正常 ${
-                  health.filter((h) => h.status === "ok").length
-                } · 需处理 ${needAction.length}`}
+            {`共 ${accounts.length} 个账号 · 正常 ${
+              health.filter((h) => h.status === "ok").length
+            } · 需处理 ${needAction.length}`}
           </div>
         </div>
         {health.length > 0 && (
@@ -562,31 +567,27 @@ function OverviewPage({
 
       <SectionTitle>各账号剩余额度</SectionTitle>
       <GlassCard blur={blur} style={cardStyle} className="w-full p-4">
-        {accounts.length === 0 ? (
-          <p className="text-sm text-neutral-600 dark:text-neutral-300">暂无账号数据。</p>
-        ) : (
-          <div className="flex flex-col gap-3">
-            {accounts.map((acc) => {
-              const rem = accountRemaining(acc);
-              return (
-                <div key={acc.uuid}>
-                  <div className="flex justify-between text-[13px]">
-                    <span>
-                      {acc.alias} · {acc.providerId}
-                    </span>
-                    <span>{rem === null ? "—" : `${rem}%`}</span>
-                  </div>
-                  <div className="mt-1 h-2 overflow-hidden rounded-full bg-neutral-200 dark:bg-neutral-700">
-                    <div
-                      className="h-full rounded-full bg-[#1C5A8C]"
-                      style={{ width: `${rem ?? 0}%` }}
-                    />
-                  </div>
+        <div className="flex flex-col gap-3">
+          {accounts.map((acc) => {
+            const rem = accountRemaining(acc);
+            return (
+              <div key={acc.uuid}>
+                <div className="flex justify-between text-[13px]">
+                  <span>
+                    {acc.alias} · {acc.providerId}
+                  </span>
+                  <span>{rem === null ? "—" : `${rem}%`}</span>
                 </div>
-              );
-            })}
-          </div>
-        )}
+                <div className="mt-1 h-2 overflow-hidden rounded-full bg-neutral-200 dark:bg-neutral-700">
+                  <div
+                    className="h-full rounded-full bg-[#1C5A8C]"
+                    style={{ width: `${rem ?? 0}%` }}
+                  />
+                </div>
+              </div>
+            );
+          })}
+        </div>
         <p className="mt-3 text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">
           以上为本机真实账号数据（非演示数）。
         </p>

@@ -19,7 +19,6 @@ function localizeAccountAlias(alias: string | null | undefined): string {
 }
 import "./styles.css";
 import "./yiwei.css";
-import { renderYiweiDashboard } from "./yiwei";
 import { mountYiweiGlass } from "./yiwei-glass/mount";
 import type {
   AccountKey,
@@ -8045,15 +8044,6 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
     </div>
     <div class="mobile-im-scroll">
       <div class="me-scroll-content">
-        ${renderYiweiDashboard(state.accounts)}
-        <div class="me-profile-card">
-          ${renderAppLogoSvg("me-profile-logo")}
-          <div class="me-profile-meta">
-            <div class="me-profile-name">${tHtml("一维AI")}</div>
-            <div class="me-profile-sub">${tHtml("{0} 个账号 · {1} 个群聊 · {2} 个 API/CLI", state.accounts.length, state.groupChats.length, extCount)}</div>
-          </div>
-        </div>
-
         <div class="me-section-title">${tHtml("账号与协作")}</div>
         <div class="me-section">
           <button id="open-yiwei-glass-btn" class="me-cell" type="button">
