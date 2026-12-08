@@ -345,6 +345,22 @@ async fn logout_dot_account(
   mgr.logout_dot_account(&app, &uuid).await
 }
 
+/// #58 通用登出：任一 provider 的账号都走同一条本机清登录态路径
+/// （见 SessionManager::logout_account），前端危险区/账号设置页共用。
+#[tauri::command]
+async fn logout_account(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以退出账号".to_string());
+  }
+  mgr.logout_account(&app, &provider_id, &uuid).await
+}
+
 #[tauri::command]
 async fn send_xiaodou_sms_code(
   mgr: State<'_, Arc<SessionManager>>,
@@ -557,6 +573,24 @@ async fn clear_direct_chat(
     return Err("仅账号管理页可以开启新对话".to_string());
   }
   mgr.clear_direct_chat(&app, &provider_id, &uuid).await
+}
+
+/// #33 单条单聊消息删除（只删本机副本，见 SessionManager::delete_direct_message）。
+#[tauri::command]
+async fn delete_direct_message(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+  msg_id: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以删除单聊消息".to_string());
+  }
+  mgr
+    .delete_direct_message(&app, &provider_id, &uuid, &msg_id)
+    .await
 }
 
 #[tauri::command]
@@ -2094,6 +2128,20 @@ async fn clear_group_messages(
   mgr.clear_group_messages(group_id).await
 }
 
+/// #33 单条群聊消息删除（只删本机副本，见 SessionManager::delete_group_message）。
+#[tauri::command]
+async fn delete_group_message(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  msg_id: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以删除群聊消息".to_string());
+  }
+  mgr.delete_group_message(group_id, msg_id).await
+}
+
 #[tauri::command]
 async fn start_group_new_topic(
   mgr: State<'_, Arc<SessionManager>>,
@@ -2372,6 +2420,8 @@ fn try_forward_cue_callback_from_cli() -> bool {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+  // #83：尽早安装 panic hook——setup 记下 cache 目录后发生的 panic 都会落盘。
+  startup_guard::install_panic_hook();
   #[cfg(desktop)]
   if try_forward_cue_callback_from_cli() {
     return;
@@ -2633,6 +2683,7 @@ pub fn run() {
       cancel_dot_browser_login,
       complete_dot_oauth_callback,
       logout_dot_account,
+      logout_account,
       send_xiaodou_sms_code,
       login_xiaodou_sms_code,
       open_xiaodou_sso_login,
@@ -2648,6 +2699,7 @@ pub fn run() {
       send_direct_message,
       resolve_direct_approval,
       clear_direct_chat,
+      delete_direct_message,
       cancel_direct_message,
       retry_direct_message,
       export_chat_markdown,
@@ -2698,6 +2750,7 @@ pub fn run() {
       save_cached_media_to_downloads,
       sync_group_message_reply,
       clear_group_messages,
+      delete_group_message,
       start_group_new_topic,
       update_group_knowledge,
       append_group_shared_context,

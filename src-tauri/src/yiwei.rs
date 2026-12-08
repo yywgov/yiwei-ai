@@ -385,7 +385,16 @@ pub fn yiwei_export_diagnostics(app: tauri::AppHandle) -> Result<DiagnosticsExpo
     }
     out.push(String::new());
 
-    // 2) Java 层未捕获异常日志（MainActivity 写的 yiwei-crash.log）。
+    // 2) Rust panic 日志（#83：install_panic_hook 写进 yiwei-rust-panic.log）。
+    let panic_log = cache_dir.join("yiwei-rust-panic.log");
+    out.push("== yiwei-rust-panic.log ==".to_string());
+    match std::fs::read_to_string(&panic_log) {
+        Ok(s) if !s.trim().is_empty() => out.push(s),
+        _ => out.push("(无记录)".to_string()),
+    }
+    out.push(String::new());
+
+    // 3) Java 层未捕获异常日志（MainActivity 写的 yiwei-crash.log）。
     let crash_log = cache_dir.join("yiwei-crash.log");
     out.push("== yiwei-crash.log ==".to_string());
     match std::fs::read_to_string(&crash_log) {
@@ -394,7 +403,7 @@ pub fn yiwei_export_diagnostics(app: tauri::AppHandle) -> Result<DiagnosticsExpo
     }
     out.push(String::new());
 
-    // 3) 本应用 logcat 片段（只取含关键词的行，避免把无关日志全倒出来）。
+    // 4) 本应用 logcat 片段（只取含关键词的行，避免把无关日志全倒出来）。
     out.push("== logcat -d -t 2000（仅含关键词的行） ==".to_string());
     let logcat_lines: Vec<String> = (|| {
         let output = std::process::Command::new("logcat")

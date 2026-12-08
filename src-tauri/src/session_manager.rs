@@ -11387,6 +11387,28 @@ impl SessionManager {
     self.clear_account_data(app, "cue", raw_uuid).await
   }
 
+  /// #58 通用登出：给所有 provider 共用一个登出入口。
+  /// 安全路径复用 `clear_account_data`：只清本机登录态——本地登录记录置为
+  /// LoggedOut、清额度/Cookie 字段、删本机 profile 目录（Cookie 与存储），
+  /// 不调任何服务商登出接口、不删账号记录、不动云端账号与远端历史对话，
+  /// 重新登录即可恢复。Muse/Hark 此前没有专属登出命令，走的也是同一条路。
+  /// 小豆另清内存里的短信预 Cookie（与 logout_xiaodou_account 一致）；
+  /// Cue 实时监听与 Dot 待处理授权由 clear_account_data 内部处理。
+  pub async fn logout_account(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    if ProviderId::parse(raw_provider).is_some_and(|p| p.is_xiaodou()) {
+      if let Some(uuid) = normalize_uuid(raw_uuid) {
+        let mut locked = self.inner.lock().await;
+        locked.xiaodou_sms_pre_cookies.remove(&uuid);
+      }
+    }
+    self.clear_account_data(app, raw_provider, raw_uuid).await
+  }
+
   fn merge_remote_cue_agents(
     existing: &[crate::storage::CueAgentProfile],
     remote: Vec<crate::storage::CueAgentProfile>,
@@ -15235,6 +15257,89 @@ impl SessionManager {
       locked.notice = Some(format!("已归档并开启新的 {} 对话", display_label));
       Self::snapshot_from_locked(&locked)
     };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
+  /// #33 单条单聊消息删除：只删本机存储文件里的本地副本，不动远端会话、
+  /// 不动其他账号的记录。归属校验：消息 id 必须属于传入的
+  /// (provider_id, uuid) 名下，否则报错，跨账号删不掉。
+  /// 先找当前话题，找不到再找已归档话题，只在定位到的那一处删除；
+  /// 发送中与待审批的消息拒绝删除，理由同 delete_group_message。
+  pub async fn delete_direct_message(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+    msg_id: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let mut locked = self.inner.lock().await;
+    let chat_idx = locked
+      .store
+      .cue_direct_chats
+      .iter()
+      .position(|c| {
+        c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &provider_id
+          && c.account_uuid == uuid
+      })
+      .ok_or_else(|| "未找到对应的直聊记录".to_string())?;
+    let (pos, topic_idx) = {
+      let chat = &locked.store.cue_direct_chats[chat_idx];
+      chat
+        .messages
+        .iter()
+        .position(|m| m.id == msg_id)
+        .map(|p| (p, None))
+        .or_else(|| {
+          chat
+            .archived_topics
+            .iter()
+            .enumerate()
+            .find_map(|(t, topic)| {
+              topic
+                .messages
+                .iter()
+                .position(|m| m.id == msg_id)
+                .map(|p| (p, Some(t)))
+            })
+        })
+        .ok_or_else(|| "未找到该消息".to_string())?
+    };
+    {
+      let target = match topic_idx {
+        None => &locked.store.cue_direct_chats[chat_idx].messages[pos],
+        Some(t) => &locked.store.cue_direct_chats[chat_idx].archived_topics[t].messages[pos],
+      };
+      if matches!(
+        target.status,
+        GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
+      ) {
+        return Err("消息正在发送中，请等待完成后再删除".to_string());
+      }
+      if target.pending_approval.is_some() {
+        return Err("该消息尚有待确认的审批，请先处理审批再删除".to_string());
+      }
+    }
+    let removed = match topic_idx {
+      None => locked.store.cue_direct_chats[chat_idx].messages.remove(pos),
+      Some(t) => locked.store.cue_direct_chats[chat_idx].archived_topics[t].messages.remove(pos),
+    };
+    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+      match topic_idx {
+        None => locked.store.cue_direct_chats[chat_idx]
+          .messages
+          .insert(pos, removed),
+        Some(t) => locked.store.cue_direct_chats[chat_idx].archived_topics[t]
+          .messages
+          .insert(pos, removed),
+      }
+      return Err(err);
+    }
+    self.mark_store_dirty();
+    drop(locked);
+    let snap = self.get_snapshot().await;
     self.emit_snapshot(app, &snap);
     Ok(snap)
   }
@@ -25698,6 +25803,51 @@ impl SessionManager {
     drop(locked);
     self.cancel_group_cue_watchers_for_group(&group_id);
     Ok(snap)
+  }
+
+  /// #33 单条群聊消息删除：只删本机存储文件里的本地副本，不动远端、
+  /// 不动其他群聊，也不影响其他成员设备上的副本（各设备各存各的）。
+  /// 归属校验：消息 id 必须属于传入的 group_id，否则报错，跨群删不掉。
+  /// 发送中（Queued/Sending/Streaming）与待审批的消息拒绝删除，避免把
+  /// 进行中的回复或审批流删成孤儿；保存失败时把消息插回原位。
+  pub async fn delete_group_message(
+    &self,
+    group_id: String,
+    msg_id: String,
+  ) -> Result<ManagerSnapshot, String> {
+    let mut locked = self.inner.lock().await;
+    let idx = locked
+      .store
+      .group_chats
+      .iter()
+      .position(|g| g.id == group_id)
+      .ok_or_else(|| "未找到对应的群聊".to_string())?;
+    let pos = locked.store.group_chats[idx]
+      .messages
+      .iter()
+      .position(|m| m.id == msg_id)
+      .ok_or_else(|| "未找到该消息".to_string())?;
+    {
+      let target = &locked.store.group_chats[idx].messages[pos];
+      if matches!(
+        target.status,
+        GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
+      ) {
+        return Err("消息正在发送中，请等待完成后再删除".to_string());
+      }
+      if target.pending_approval.is_some() {
+        return Err("该消息尚有待确认的审批，请先处理审批再删除".to_string());
+      }
+    }
+    let removed = locked.store.group_chats[idx].messages.remove(pos);
+    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+      locked.store.group_chats[idx].messages.insert(pos, removed);
+      return Err(err);
+    }
+    if let Ok(mut map) = self.group_webview_interactions.lock() {
+      map.remove(&removed.id);
+    }
+    Ok(Self::snapshot_from_locked(&locked))
   }
 
   pub async fn start_group_new_topic(

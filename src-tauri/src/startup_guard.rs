@@ -13,10 +13,13 @@
 // 3. 提示走 JNI 调 Kotlin 的 YiweiStartupToast（主线程 Looper 上弹 AlertDialog），
 //    不依赖 Tauri 窗口——窗口都建不出来的时候，Tauri 的 dialog 根本不可用。
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 static STARTUP_CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
+static PANIC_HOOK_INSTALLED: std::sync::Once = std::sync::Once::new();
 
 /// setup 一开始就记下 cache 目录，供失败路径写诊断日志用。
 pub fn note_cache_dir(dir: PathBuf) {
@@ -29,18 +32,71 @@ fn startup_log_path() -> Option<PathBuf> {
     .map(|d| d.join("yiwei-startup-error.log"))
 }
 
-/// 把启动失败原因写进 cacheDir/yiwei-startup-error.log（无需权限，用户无需 adb 即可提供）。
+fn now_unix_secs() -> u64 {
+  SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map(|d| d.as_secs())
+    .unwrap_or(0)
+}
+
+/// 往诊断日志追加一行（带 unix 时间戳）。写失败安静吞掉，绝不 panic。
+/// 单条日志超 200KB 时先截断重写，避免反复失败把文件无限撑大。
+fn append_diagnostic_log(path: &PathBuf, entry: &str) {
+  use std::fs::OpenOptions;
+  if let Ok(meta) = std::fs::metadata(path) {
+    if meta.len() > 200_000 {
+      let _ = std::fs::write(path, format!("[{}] 日志已截断（此前超过 200KB）\n", now_unix_secs()));
+    }
+  }
+  if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+    let _ = f.write_all(format!("[{}] {entry}\n", now_unix_secs()).as_bytes());
+  }
+}
+
+/// 把启动失败原因追加进 cacheDir/yiwei-startup-error.log（无需权限，用户无需 adb 即可提供）。
+/// 追加而非覆盖：反复启动失败时历史记录都保留，导出诊断时能看到每次失败。
 /// 写失败也不要紧：安静吞掉，提示通道还在。
 pub fn record_startup_failure(msg: &str) {
   if let Some(path) = startup_log_path() {
-    let body = format!(
-      "yiwei-ai startup failure\npackage: me.yiwei.ai\nversion: {}\n{}\n",
-      env!("CARGO_PKG_VERSION"),
-      msg
+    append_diagnostic_log(
+      &path,
+      &format!(
+        "startup failure\npackage: me.yiwei.ai\nversion: {}\n{msg}",
+        env!("CARGO_PKG_VERSION")
+      ),
     );
-    let _ = std::fs::write(&path, body);
   }
   eprintln!("[yiwei-ai] startup failure: {msg}");
+}
+
+/// 安装 Rust panic hook（#83）：panic 不再只打 logcat，同时追加写进
+/// cacheDir/yiwei-rust-panic.log（与启动失败日志同一目录），设置页“导出诊断日志”
+/// 会一并带上，用户无需 adb 就能提供崩溃记录。
+/// hook 本身全程 best-effort、绝不 panic；同时保留 eprintln，logcat 里仍能看到。
+/// 注意：hook 要在 setup 记下 cache 目录后才有文件可写——启动极早期
+/// （note_cache_dir 之前）的 panic 仍只有 logcat；setup 完成后的 panic 都会落盘。
+/// hook 在 panic 触发时即执行，即使外层 catch_unwind 接住也不会漏记。
+pub fn install_panic_hook() {
+  PANIC_HOOK_INSTALLED.call_once(|| {
+    std::panic::set_hook(Box::new(|info| {
+      let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+        (*s).to_string()
+      } else if let Some(s) = info.payload().downcast_ref::<String>() {
+        s.clone()
+      } else {
+        "未知 panic（payload 不是字符串）".to_string()
+      };
+      let location = info
+        .location()
+        .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+        .unwrap_or_else(|| "未知位置".to_string());
+      let entry = format!("rust panic\n位置：{location}\n原因：{payload}");
+      if let Some(dir) = STARTUP_CACHE_DIR.get() {
+        append_diagnostic_log(&dir.join("yiwei-rust-panic.log"), &entry);
+      }
+      eprintln!("[yiwei-ai] rust panic at {location}: {payload}");
+    }));
+  });
 }
 
 /// 经 JNI 弹原生启动失败对话框（Android only）。
@@ -117,8 +173,23 @@ pub fn show_startup_error(msg: &str) {
   }));
   match outcome {
     Ok(Ok(())) => {}
-    Ok(Err(e)) => eprintln!("[yiwei-ai] show_startup_error failed: {e}"),
-    Err(_) => eprintln!("[yiwei-ai] show_startup_error panicked (android context not ready)"),
+    // #78：提示通道本身失败也不能只打 logcat——同样追加进启动失败日志，
+    // 否则“弹不出对话框”的失败原因在导出的诊断里看不到。
+    Ok(Err(e)) => {
+      if let Some(path) = startup_log_path() {
+        append_diagnostic_log(&path, &format!("show_startup_error 提示失败：{e}"));
+      }
+      eprintln!("[yiwei-ai] show_startup_error failed: {e}");
+    }
+    Err(_) => {
+      if let Some(path) = startup_log_path() {
+        append_diagnostic_log(
+          &path,
+          "show_startup_error 提示失败：android context 未就绪导致 panic",
+        );
+      }
+      eprintln!("[yiwei-ai] show_startup_error panicked (android context not ready)");
+    }
   }
 }
 
