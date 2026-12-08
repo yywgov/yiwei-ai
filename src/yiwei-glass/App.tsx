@@ -104,6 +104,179 @@ function SectionTitle({ children }: { children: string }) {
   );
 }
 
+/**
+ * WebGL2 是否可用：只建 context、不编译 shader。
+ * 注意：破损的 ANGLE（如本容器）在编译 shader 时会 native 崩进程，
+ * getContext 本身是安全的；这里绝不编译任何 shader 做探测。
+ */
+function detectWebGL2(): boolean {
+  try {
+    const c = document.createElement("canvas");
+    return c.getContext("webgl2") !== null;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 无 WebGL2 时的开关兜底（原生样式）。
+ * 上游 Switch / RangeSlider 只有 WebGL canvas 渲染、无 CSS 样子，
+ * 无 WebGL2 时会隐形但仍可点——按计划 §5.3 记下来并按原有样式兜底，
+ * 而不是硬塞看不见的控件。
+ */
+function FallbackSwitch({
+  checked,
+  onChange,
+  label,
+  description,
+}: {
+  checked: boolean;
+  onChange: (v: boolean) => void;
+  label: string;
+  description?: string;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-3">
+      <div>
+        <div className="text-[13px] font-medium text-neutral-900 dark:text-white">{label}</div>
+        {description && <div className="text-xs text-neutral-500">{description}</div>}
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        aria-label={label}
+        onClick={() => onChange(!checked)}
+        className={`relative h-7 w-12 shrink-0 rounded-full transition-colors ${
+          checked ? "bg-[#1C5A8C]" : "bg-neutral-300 dark:bg-neutral-600"
+        }`}
+      >
+        <span
+          className={`absolute top-0.5 size-6 rounded-full bg-white shadow transition-all ${
+            checked ? "left-[22px]" : "left-0.5"
+          }`}
+        />
+      </button>
+    </div>
+  );
+}
+
+function FallbackSlider({
+  label,
+  value,
+  min,
+  max,
+  step,
+  onChange,
+}: {
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  onChange: (v: number) => void;
+}) {
+  return (
+    <label className="block py-1">
+      <span className="flex justify-between text-[13px] text-neutral-900 dark:text-white">
+        <span>{label}</span>
+        <span>{value}</span>
+      </span>
+      <input
+        type="range"
+        role="slider"
+        aria-label={label}
+        aria-valuenow={value}
+        aria-valuemin={min}
+        aria-valuemax={max}
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        onChange={(e) => onChange(Number(e.target.value))}
+        className="w-full accent-[#1C5A8C]"
+      />
+    </label>
+  );
+}
+
+function GlassOrFallbackSwitch({
+  webgl2,
+  checked,
+  onChange,
+  label,
+  description,
+}: {
+  webgl2: boolean;
+  checked: boolean;
+  onChange: (v: boolean) => void;
+  label: string;
+  description?: string;
+}) {
+  if (webgl2) {
+    return (
+      <Switch
+        checked={checked}
+        onChange={onChange}
+        label={label}
+        description={description}
+        color="#1C5A8C"
+      />
+    );
+  }
+  return (
+    <FallbackSwitch
+      checked={checked}
+      onChange={onChange}
+      label={label}
+      description={description}
+    />
+  );
+}
+
+function GlassOrFallbackSlider({
+  webgl2,
+  label,
+  value,
+  min,
+  max,
+  step,
+  onChange,
+}: {
+  webgl2: boolean;
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  onChange: (v: number) => void;
+}) {
+  if (webgl2) {
+    return (
+      <RangeSlider
+        label={label}
+        value={value}
+        min={min}
+        max={max}
+        step={step}
+        showValue
+        color="#1C5A8C"
+        onChange={onChange}
+      />
+    );
+  }
+  return (
+    <FallbackSlider
+      label={label}
+      value={value}
+      min={min}
+      max={max}
+      step={step}
+      onChange={onChange}
+    />
+  );
+}
+
 export default function YiweiGlassApp({
   bridge,
   onClose,
@@ -118,6 +291,7 @@ export default function YiweiGlassApp({
   const [refreshing, setRefreshing] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const mainRef = useRef<HTMLDivElement | null>(null);
+  const webgl2 = useMemo(detectWebGL2, []);
 
   useEffect(() => {
     setGlassTempo(params.tempo);
@@ -222,6 +396,7 @@ export default function YiweiGlassApp({
           )}
           {page === "rules" && (
             <RulesPage
+              webgl2={webgl2}
               autoApprove={autoApprove}
               radius={params.radius}
               blur={params.blur}
@@ -237,10 +412,16 @@ export default function YiweiGlassApp({
             />
           )}
           {page === "vault" && (
-            <VaultPage radius={params.radius} blur={params.blur} onExport={bridge.exportBackup} />
+            <VaultPage
+              webgl2={webgl2}
+              radius={params.radius}
+              blur={params.blur}
+              onExport={bridge.exportBackup}
+            />
           )}
           {page === "settings" && (
             <SettingsPage
+              webgl2={webgl2}
               params={params}
               onParams={setParams}
               radius={params.radius}
@@ -540,12 +721,14 @@ function AccountsPage({
 }
 
 function RulesPage({
+  webgl2,
   autoApprove,
   radius,
   blur,
   onSaved,
   onSave,
 }: {
+  webgl2: boolean;
   autoApprove: boolean;
   radius: number;
   blur: number;
@@ -557,7 +740,8 @@ function RulesPage({
   return (
     <div>
       <GlassCard blur={blur} style={cardStyle} className="w-full p-4">
-        <Switch
+        <GlassOrFallbackSwitch
+          webgl2={webgl2}
           checked={pending ?? autoApprove}
           onChange={(v) => {
             if (v !== autoApprove) setPending(v);
@@ -565,8 +749,12 @@ function RulesPage({
           }}
           label="自动批准"
           description={autoApprove ? "常规操作自动放行中" : "全部操作需人工确认"}
-          color="#1C5A8C"
         />
+        {!webgl2 && (
+          <p className="mt-2 text-xs text-neutral-500 dark:text-neutral-400">
+            当前为纯 CSS 模式（本设备 WebGL2 不可用），开关为原生样式兜底。
+          </p>
+        )}
         {pending !== null && (
           <div className="mt-4">
             <GlassSlideToConfirm
@@ -634,10 +822,12 @@ function RulesPage({
 }
 
 function VaultPage({
+  webgl2,
   radius,
   blur,
   onExport,
 }: {
+  webgl2: boolean;
   radius: number;
   blur: number;
   onExport: (passphrase: string) => Promise<{ filename: string; bytes: number }>;
@@ -692,7 +882,8 @@ function VaultPage({
   return (
     <div>
       <GlassCard blur={blur} style={cardStyle} className="w-full p-4">
-        <Switch
+        <GlassOrFallbackSwitch
+          webgl2={webgl2}
           checked={lockOn}
           onChange={(v) => {
             setAppLockEnabled(v);
@@ -700,7 +891,6 @@ function VaultPage({
           }}
           label="应用锁"
           description={lockOn ? "已开启（WebAuthn + PIN 兜底）" : "未开启"}
-          color="#1C5A8C"
         />
         <p className="mt-2 text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">
           应用锁用 WebAuthn（有生物识别的设备走系统生物识别）+ PIN 兜底，
@@ -783,11 +973,13 @@ function VaultPage({
 }
 
 function SettingsPage({
+  webgl2,
   params,
   onParams,
   radius,
   blur,
 }: {
+  webgl2: boolean;
   params: GlassParams;
   onParams: (p: GlassParams) => void;
   radius: number;
@@ -797,47 +989,49 @@ function SettingsPage({
   const set = (patch: Partial<GlassParams>) => onParams({ ...params, ...patch });
   return (
     <div>
+      {!webgl2 && (
+        <p className="mb-2 text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">
+          当前为纯 CSS 模式（本设备 WebGL2 不可用）：滑杆与开关为原生样式兜底，
+          玻璃折射需在支持 WebGL2 的设备上查看。
+        </p>
+      )}
       <GlassCard blur={blur} style={cardStyle} className="w-full p-4">
         <div className="text-[15px] font-semibold">玻璃参数</div>
         <div className="mt-2 flex flex-col gap-1">
-          <RangeSlider
+          <GlassOrFallbackSlider
+            webgl2={webgl2}
             label="模糊"
             value={params.blur}
             min={0}
             max={40}
             step={1}
-            showValue
-            color="#1C5A8C"
             onChange={(v) => set({ blur: Math.round(v) })}
           />
-          <RangeSlider
+          <GlassOrFallbackSlider
+            webgl2={webgl2}
             label="饱和"
             value={params.sat}
             min={100}
             max={250}
             step={5}
-            showValue
-            color="#1C5A8C"
             onChange={(v) => set({ sat: Math.round(v) })}
           />
-          <RangeSlider
+          <GlassOrFallbackSlider
+            webgl2={webgl2}
             label="高光"
             value={params.hi}
             min={0}
             max={2}
             step={0.1}
-            showValue
-            color="#1C5A8C"
             onChange={(v) => set({ hi: Math.round(v * 10) / 10 })}
           />
-          <RangeSlider
+          <GlassOrFallbackSlider
+            webgl2={webgl2}
             label="圆角"
             value={params.radius}
             min={8}
             max={40}
             step={1}
-            showValue
-            color="#1C5A8C"
             onChange={(v) => set({ radius: Math.round(v) })}
           />
         </div>
@@ -871,12 +1065,12 @@ function SettingsPage({
           <div className="text-[13px] leading-relaxed">
             浅 / 深色跟随系统（引擎与本页一致）。
           </div>
-          <Switch
+          <GlassOrFallbackSwitch
+            webgl2={webgl2}
             checked={params.reducedMotion}
             onChange={(v) => set({ reducedMotion: v })}
             label="减动效"
             description="只关本岛 CSS 动效；引擎弹簧跟随系统减动效设置"
-            color="#1C5A8C"
           />
         </div>
         <div className="mt-4">
