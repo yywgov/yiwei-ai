@@ -1,0 +1,909 @@
+// 一维AI 玻璃岛：五页（总览 / 账号 / 守则 / 保险箱 / 设置），React 19 岛。
+// 数据全部走 bridge（main.ts 的真实账号/设置/命令），不硬编原型演示数：
+// 原型数字（7,430/12,000、62%、健康分 92、本周 3,214 次、柱状图序列）是视觉基准，
+// 本岛显示 computeQuotaOverview / checkAccountHealth 算出的真实值；
+// 原型里无真实数据源的“本周用量序列”改用各账号实时剩余额度条形（真实数据）。
+// 修正③：额度偏低用黄点（amber），与告警语义一致，不用绿点。
+// 安全语义：滑动确认阈值 92%；保险箱 PIN 为演示（任意 4 位，不校验、不保存）。
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { GlassCard } from "../components/liquid-glass/glass-card";
+import { GlassBadge } from "../components/liquid-glass/glass-badge";
+import { GlassButton } from "../components/liquid-glass/glass-button";
+import { GlassTabs } from "../components/liquid-glass/glass-tabs";
+import { GlassSlideToConfirm } from "../components/liquid-glass/glass-slide-to-confirm";
+import { GlassSearch, type GlassSearchItem } from "../components/liquid-glass/glass-search";
+import { GlassInput } from "../components/liquid-glass/glass-input";
+import {
+  GlassAccordion,
+  GlassAccordionContent,
+  GlassAccordionItem,
+  GlassAccordionList,
+  GlassAccordionTrigger,
+} from "../components/liquid-glass/glass-accordion";
+import {
+  GlassDialog,
+  GlassDialogClose,
+  GlassDialogContent,
+  GlassDialogDescription,
+  GlassDialogFooter,
+  GlassDialogTitle,
+  GlassDialogTrigger,
+} from "../components/liquid-glass/glass-dialog";
+import { Switch } from "../components/liquid-glass/controls/Switch";
+import { RangeSlider } from "../components/liquid-glass/controls/RangeSlider";
+import { setGlassTempo } from "../components/liquid-glass/engine";
+import {
+  accountRemaining,
+  autoApproveCheck,
+  checkAccountHealth,
+  computeQuotaOverview,
+  isAppLockEnabled,
+  setAppLockEnabled,
+  tryWebAuthnUnlock,
+  type YiweiHealth,
+} from "../yiwei";
+import type { AccountRecord } from "../types";
+import {
+  DEFAULT_GLASS_PARAMS,
+  loadGlassParams,
+  saveGlassParams,
+  type GlassParams,
+  type YiweiGlassBridge,
+} from "./bridge";
+
+type PageId = "overview" | "accounts" | "rules" | "vault" | "settings";
+
+const TABS: readonly { value: PageId; label: string }[] = [
+  { value: "overview", label: "总览" },
+  { value: "accounts", label: "账号" },
+  { value: "rules", label: "守则" },
+  { value: "vault", label: "保险箱" },
+  { value: "settings", label: "设置" },
+];
+
+const STATUS_META: Record<YiweiHealth["status"], { label: string; dot: string }> = {
+  ok: { label: "正常", dot: "#22c55e" },
+  warn: { label: "偏低", dot: "#f59e0b" },
+  critical: { label: "已用尽", dot: "#ef4444" },
+  offline: { label: "离线", dot: "#9ca3af" },
+};
+
+/** 常规操作白名单（与 yiwei.ts 的 AUTO_OK 一致，见该文件注释）。 */
+const AUTO_OK_ROWS: { action: string; label: string }[] = [
+  { action: "switch_account", label: "切换账号" },
+  { action: "reload_account", label: "刷新额度" },
+  { action: "trigger_quota_sync", label: "触发额度同步" },
+  { action: "select_provider", label: "选择服务商" },
+  { action: "copy_account_cookie", label: "复制账号 Cookie" },
+  { action: "send_group_message", label: "发送群聊消息" },
+  { action: "sync_group_message_reply", label: "同步群聊回复" },
+];
+
+/** 高危操作（与 yiwei.ts 的 ALWAYS_CONFIRM 一致）：永远人工确认，界面不提供绕过。 */
+const ALWAYS_CONFIRM_ROWS: { action: string; label: string }[] = [
+  { action: "remove_account", label: "移除账号" },
+  { action: "delete_group_chat", label: "删除群聊" },
+  { action: "clear_account_data", label: "清空账号数据" },
+  { action: "logout", label: "登出" },
+  { action: "payment", label: "付款" },
+  { action: "purchase", label: "购买" },
+  { action: "delete_profile", label: "删除资料" },
+  { action: "unbind", label: "解绑" },
+];
+
+function cookieDaysLeft(acc: AccountRecord): number | null {
+  if (typeof acc.cookieExpiresAtMs !== "number") return null;
+  return Math.floor((acc.cookieExpiresAtMs - Date.now()) / 86_400_000);
+}
+
+function SectionTitle({ children }: { children: string }) {
+  return (
+    <div className="mt-5 mb-2 text-[13px] font-semibold text-neutral-700 dark:text-neutral-200">
+      {children}
+    </div>
+  );
+}
+
+export default function YiweiGlassApp({
+  bridge,
+  onClose,
+}: {
+  bridge: YiweiGlassBridge;
+  onClose: () => void;
+}) {
+  const [page, setPage] = useState<PageId>("overview");
+  const [params, setParams] = useState<GlassParams>(loadGlassParams);
+  const [accounts, setAccounts] = useState<AccountRecord[]>(() => bridge.getAccounts());
+  const [autoApprove, setAutoApprove] = useState<boolean>(() => bridge.getAutoApprove());
+  const [refreshing, setRefreshing] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const mainRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setGlassTempo(params.tempo);
+  }, [params.tempo]);
+
+  useEffect(() => {
+    saveGlassParams(params);
+  }, [params]);
+
+  useEffect(() => {
+    if (!notice) return;
+    const t = window.setTimeout(() => setNotice(null), 4000);
+    return () => window.clearTimeout(t);
+  }, [notice]);
+
+  useEffect(() => {
+    mainRef.current?.scrollTo({ top: 0 });
+  }, [page]);
+
+  const overview = useMemo(() => computeQuotaOverview(accounts), [accounts]);
+  const health = useMemo(() => checkAccountHealth(accounts), [accounts]);
+  const needAction = useMemo(() => health.filter((h) => h.needsAction), [health]);
+  // 一维健康分：本地计算（100 起扣：已用尽 −25/个、偏低 −10/个、离线 −15/个）。
+  const healthScore = useMemo(() => {
+    if (accounts.length === 0) return null;
+    return Math.max(
+      0,
+      100 -
+        25 * overview.criticalAccounts -
+        10 * overview.lowAccounts -
+        15 * overview.loggedOutAccounts,
+    );
+  }, [accounts.length, overview]);
+
+  const refresh = async () => {
+    setRefreshing(true);
+    try {
+      const ok = await bridge.refreshQuota();
+      setAccounts(bridge.getAccounts());
+      setNotice(ok ? "额度已同步" : "额度同步未成功，请稍后重试");
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const rootStyle = {
+    "--yg-blur": `${params.blur}px`,
+    "--yg-sat": `${params.sat}%`,
+    "--yg-hi": String(params.hi),
+    "--yg-radius": `${params.radius}px`,
+  } as CSSProperties;
+
+  return (
+    <div
+      className="yg-root"
+      style={rootStyle}
+      data-reduced-motion={params.reducedMotion ? "1" : undefined}
+    >
+      <div className="yg-backdrop" aria-hidden="true">
+        <i />
+        <i />
+        <i />
+        <i />
+      </div>
+
+      <header className="yg-header">
+        <div>
+          <div className="text-[17px] font-semibold leading-tight">一维玻璃</div>
+          <div className="text-xs text-neutral-500 dark:text-neutral-400">
+            Liquid Glass · 总览 / 账号 / 守则 / 保险箱 / 设置
+          </div>
+        </div>
+        <GlassButton size="sm" onClick={onClose}>
+          关闭
+        </GlassButton>
+      </header>
+
+      <main ref={mainRef} className="yg-main">
+        <div key={page} className="yg-page-enter">
+          {page === "overview" && (
+            <OverviewPage
+              accounts={accounts}
+              overview={overview}
+              health={health}
+              needAction={needAction}
+              healthScore={healthScore}
+              refreshing={refreshing}
+              radius={params.radius}
+              blur={params.blur}
+              onRefresh={refresh}
+              onGotoAccounts={() => setPage("accounts")}
+            />
+          )}
+          {page === "accounts" && (
+            <AccountsPage
+              accounts={accounts}
+              refreshing={refreshing}
+              radius={params.radius}
+              blur={params.blur}
+              onRefresh={refresh}
+            />
+          )}
+          {page === "rules" && (
+            <RulesPage
+              autoApprove={autoApprove}
+              radius={params.radius}
+              blur={params.blur}
+              onSaved={(v, ok) => {
+                if (ok) {
+                  setAutoApprove(v);
+                  setNotice(v ? "自动批准已开启" : "自动批准已关闭");
+                } else {
+                  setNotice("保存失败，请重试");
+                }
+              }}
+              onSave={bridge.setAutoApprove}
+            />
+          )}
+          {page === "vault" && (
+            <VaultPage radius={params.radius} blur={params.blur} onExport={bridge.exportBackup} />
+          )}
+          {page === "settings" && (
+            <SettingsPage
+              params={params}
+              onParams={setParams}
+              radius={params.radius}
+              blur={params.blur}
+            />
+          )}
+        </div>
+      </main>
+
+      <nav className="yg-tabbar" aria-label="一维玻璃分页">
+        <GlassTabs
+          options={TABS}
+          value={page}
+          onValueChange={setPage}
+          aria-label="一维玻璃分页"
+          size="md"
+          className="w-full max-w-[420px]"
+        />
+      </nav>
+
+      {notice && <div className="yg-notice">{notice}</div>}
+    </div>
+  );
+}
+
+function OverviewPage({
+  accounts,
+  overview,
+  health,
+  needAction,
+  healthScore,
+  refreshing,
+  radius,
+  blur,
+  onRefresh,
+  onGotoAccounts,
+}: {
+  accounts: AccountRecord[];
+  overview: ReturnType<typeof computeQuotaOverview>;
+  health: YiweiHealth[];
+  needAction: YiweiHealth[];
+  healthScore: number | null;
+  refreshing: boolean;
+  radius: number;
+  blur: number;
+  onRefresh: () => void;
+  onGotoAccounts: () => void;
+}) {
+  const avg = overview.avgRemainingPercent === null ? "—" : `${overview.avgRemainingPercent}%`;
+  const cardStyle = { borderRadius: `${radius}px` } as CSSProperties;
+  return (
+    <div>
+      <GlassCard blur={blur} style={cardStyle} className="w-full p-4">
+        <div className="flex items-center justify-between gap-2">
+          <div className="text-[15px] font-semibold">额度总览</div>
+          <GlassButton size="sm" onClick={onRefresh}>
+            {refreshing ? "同步中…" : "刷新额度"}
+          </GlassButton>
+        </div>
+        {accounts.length === 0 ? (
+          <p className="mt-3 text-sm leading-relaxed text-neutral-600 dark:text-neutral-300">
+            还没有账号，先在主界面添加一个 Muse 或 Hark 账号。
+          </p>
+        ) : (
+          <>
+            <div className="mt-3 grid grid-cols-4 gap-2 text-center">
+              <div>
+                <div className="text-lg font-semibold">
+                  {overview.authedAccounts}/{overview.totalAccounts}
+                </div>
+                <div className="text-xs text-neutral-500 dark:text-neutral-400">已登录</div>
+              </div>
+              <div>
+                <div className="text-lg font-semibold">{avg}</div>
+                <div className="text-xs text-neutral-500 dark:text-neutral-400">平均剩余</div>
+              </div>
+              <div>
+                <div className="text-lg font-semibold">{overview.criticalAccounts}</div>
+                <div className="text-xs text-neutral-500 dark:text-neutral-400">已用尽</div>
+              </div>
+              <div>
+                <div className="text-lg font-semibold">{overview.lowAccounts}</div>
+                <div className="text-xs text-neutral-500 dark:text-neutral-400">偏低</div>
+              </div>
+            </div>
+            {overview.lowestRemaining && (
+              <div className="mt-3 flex items-center gap-2 text-[13px]">
+                {/* 修正③：偏低告警用黄点，不用绿点 */}
+                <span
+                  className="inline-block size-2 shrink-0 rounded-full bg-amber-500"
+                  aria-hidden="true"
+                />
+                <span>
+                  额度水位 · {overview.lowAccounts > 0 ? "1 个账号偏低" : "剩余最少"}：
+                  {overview.lowestRemaining.alias}（{overview.lowestRemaining.providerId}）剩{" "}
+                  {overview.lowestRemaining.remainingPercent}%
+                </span>
+              </div>
+            )}
+            {needAction.length > 0 ? (
+              <div className="mt-3 flex items-center justify-between gap-2">
+                <span className="text-[13px]">⚠ {needAction.length} 个账号需要处理</span>
+                <GlassButton size="sm" onClick={onGotoAccounts}>
+                  去处理
+                </GlassButton>
+              </div>
+            ) : (
+              <div className="mt-3 text-[13px]">✓ 全部账号状态正常</div>
+            )}
+          </>
+        )}
+      </GlassCard>
+
+      <SectionTitle>健康分</SectionTitle>
+      <GlassCard blur={blur} style={cardStyle} className="w-full p-4">
+        <div className="flex items-center gap-4">
+          <div className="text-4xl font-semibold">{healthScore === null ? "—" : healthScore}</div>
+          <div className="text-[13px] leading-relaxed text-neutral-600 dark:text-neutral-300">
+            一维健康分 · 本地计算
+            <br />
+            {accounts.length === 0
+              ? "添加账号后开始计分"
+              : `共 ${accounts.length} 个账号 · 正常 ${
+                  health.filter((h) => h.status === "ok").length
+                } · 需处理 ${needAction.length}`}
+          </div>
+        </div>
+        {health.length > 0 && (
+          <div className="mt-3 flex flex-wrap gap-2">
+            {health.map((h) => (
+              <GlassBadge key={h.uuid} dotColor={STATUS_META[h.status].dot}>
+                {`${h.alias} ${STATUS_META[h.status].label}`}
+              </GlassBadge>
+            ))}
+          </div>
+        )}
+      </GlassCard>
+
+      <SectionTitle>各账号剩余额度</SectionTitle>
+      <GlassCard blur={blur} style={cardStyle} className="w-full p-4">
+        {accounts.length === 0 ? (
+          <p className="text-sm text-neutral-600 dark:text-neutral-300">暂无账号数据。</p>
+        ) : (
+          <div className="flex flex-col gap-3">
+            {accounts.map((acc) => {
+              const rem = accountRemaining(acc);
+              return (
+                <div key={acc.uuid}>
+                  <div className="flex justify-between text-[13px]">
+                    <span>
+                      {acc.alias} · {acc.providerId}
+                    </span>
+                    <span>{rem === null ? "—" : `${rem}%`}</span>
+                  </div>
+                  <div className="mt-1 h-2 overflow-hidden rounded-full bg-neutral-200 dark:bg-neutral-700">
+                    <div
+                      className="h-full rounded-full bg-[#1C5A8C]"
+                      style={{ width: `${rem ?? 0}%` }}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+        <p className="mt-3 text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">
+          以上为本机真实账号数据（非演示数）。
+        </p>
+      </GlassCard>
+    </div>
+  );
+}
+
+function AccountsPage({
+  accounts,
+  refreshing,
+  radius,
+  blur,
+  onRefresh,
+}: {
+  accounts: AccountRecord[];
+  refreshing: boolean;
+  radius: number;
+  blur: number;
+  onRefresh: () => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [open, setOpen] = useState<string[]>([]);
+  const cardStyle = { borderRadius: `${radius}px` } as CSSProperties;
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return accounts;
+    return accounts.filter(
+      (a) =>
+        a.alias.toLowerCase().includes(q) ||
+        a.providerId.toLowerCase().includes(q),
+    );
+  }, [accounts, query]);
+
+  return (
+    <div>
+      <GlassSearch
+        label="搜索账号"
+        placeholder="搜索账号别名或服务商"
+        className="w-full"
+        layers={[
+          {
+            value: "accounts",
+            label: "账号",
+            icon: <span aria-hidden="true">⌕</span>,
+            items: accounts.map((a) => ({
+              value: a.uuid,
+              label: a.alias,
+              description: `${a.providerId} · ${a.authState}`,
+              keywords: [a.providerId, a.alias],
+            })),
+          },
+        ]}
+        onQueryChange={setQuery}
+        onAction={(item: GlassSearchItem) => {
+          setQuery(item.label);
+          setOpen([item.value]);
+        }}
+      />
+
+      <div className="mt-3 flex items-center justify-between">
+        <span className="text-[13px] text-neutral-600 dark:text-neutral-300">
+          共 {filtered.length} 个账号
+        </span>
+        <GlassButton size="sm" onClick={onRefresh}>
+          {refreshing ? "同步中…" : "刷新额度"}
+        </GlassButton>
+      </div>
+
+      {filtered.length === 0 ? (
+        <GlassCard blur={blur} style={cardStyle} className="mt-3 w-full p-4">
+          <p className="text-sm text-neutral-600 dark:text-neutral-300">
+            {accounts.length === 0 ? "还没有账号，先在主界面添加。" : "没有匹配的账号。"}
+          </p>
+        </GlassCard>
+      ) : (
+        <GlassAccordion
+          className="mt-3"
+          value={open}
+          onValueChange={setOpen}
+          blur={blur}
+        >
+          <GlassAccordionList>
+            {filtered.map((acc) => {
+              const h = checkAccountHealth([acc])[0];
+              const rem = accountRemaining(acc);
+              const days = cookieDaysLeft(acc);
+              return (
+                <GlassAccordionItem key={acc.uuid} value={acc.uuid}>
+                  <GlassAccordionTrigger>
+                    <span className="flex w-full items-center justify-between gap-2">
+                      <span className="truncate">
+                        {acc.alias} · {acc.providerId}
+                      </span>
+                      <GlassBadge dotColor={STATUS_META[h.status].dot}>
+                        {STATUS_META[h.status].label}
+                      </GlassBadge>
+                    </span>
+                  </GlassAccordionTrigger>
+                  <GlassAccordionContent>
+                    <div className="flex flex-col gap-1.5 text-[13px] leading-relaxed">
+                      <div>剩余额度：{rem === null ? "—" : `${rem}%`}</div>
+                      {acc.quotaDetail && (
+                        <>
+                          <div>
+                            套餐：{acc.quotaDetail.planLabel} {acc.quotaDetail.planValue}
+                          </div>
+                          {acc.quotaDetail.planUsedPercent !== null && (
+                            <div>套餐已用：{acc.quotaDetail.planUsedPercent}%</div>
+                          )}
+                        </>
+                      )}
+                      <div>
+                        Cookie：{acc.authState !== "authenticated" ? "未登录" : "已登录"}
+                        {days !== null && ` · 剩余 ${days} 天`}
+                      </div>
+                      <div>状态：{h.reason}</div>
+                    </div>
+                  </GlassAccordionContent>
+                </GlassAccordionItem>
+              );
+            })}
+          </GlassAccordionList>
+        </GlassAccordion>
+      )}
+
+      <p className="mt-4 text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">
+        登出、删除等高危操作请回主界面账号页操作，须人工确认。
+      </p>
+    </div>
+  );
+}
+
+function RulesPage({
+  autoApprove,
+  radius,
+  blur,
+  onSaved,
+  onSave,
+}: {
+  autoApprove: boolean;
+  radius: number;
+  blur: number;
+  onSaved: (v: boolean, ok: boolean) => void;
+  onSave: (v: boolean) => Promise<boolean>;
+}) {
+  const [pending, setPending] = useState<boolean | null>(null);
+  const cardStyle = { borderRadius: `${radius}px` } as CSSProperties;
+  return (
+    <div>
+      <GlassCard blur={blur} style={cardStyle} className="w-full p-4">
+        <Switch
+          checked={pending ?? autoApprove}
+          onChange={(v) => {
+            if (v !== autoApprove) setPending(v);
+            else setPending(null);
+          }}
+          label="自动批准"
+          description={autoApprove ? "常规操作自动放行中" : "全部操作需人工确认"}
+          color="#1C5A8C"
+        />
+        {pending !== null && (
+          <div className="mt-4">
+            <GlassSlideToConfirm
+              threshold={0.92}
+              pendingLabel="保存中…"
+              successLabel={pending ? "已开启" : "已关闭"}
+              errorLabel="保存失败，请再滑一次"
+              resetAfter={4000}
+              onConfirm={async () => {
+                const ok = await onSave(pending);
+                onSaved(pending, ok);
+                if (!ok) throw new Error("save failed");
+                setPending(null);
+              }}
+              onConfirmError={() => setPending(null)}
+            >
+              {pending ? "滑动确认开启自动批准" : "滑动确认关闭自动批准"}
+            </GlassSlideToConfirm>
+            <p className="mt-2 text-xs text-neutral-500 dark:text-neutral-400">
+              滑到头（92%）才生效，未到头回弹，防误触。
+            </p>
+          </div>
+        )}
+      </GlassCard>
+
+      <SectionTitle>常规操作 · 自动放行白名单</SectionTitle>
+      <GlassCard blur={blur} style={cardStyle} className="w-full p-4">
+        <div className="flex flex-col gap-2.5">
+          {AUTO_OK_ROWS.map((row) => {
+            const d = autoApproveCheck(row.action, autoApprove);
+            return (
+              <div key={row.action} className="flex items-center justify-between gap-2 text-[13px]">
+                <span>
+                  {row.label}
+                  <span className="text-neutral-400"> · {row.action}</span>
+                </span>
+                <GlassBadge dotColor={d.allowed ? "#22c55e" : "#f59e0b"}>
+                  {d.allowed ? "自动放行" : "需确认"}
+                </GlassBadge>
+              </div>
+            );
+          })}
+        </div>
+      </GlassCard>
+
+      <SectionTitle>高危操作 · 永远人工确认</SectionTitle>
+      <GlassCard blur={blur} style={cardStyle} className="w-full p-4">
+        <div className="flex flex-col gap-2.5">
+          {ALWAYS_CONFIRM_ROWS.map((row) => (
+            <div key={row.action} className="flex items-center justify-between gap-2 text-[13px]">
+              <span>
+                {row.label}
+                <span className="text-neutral-400"> · {row.action}</span>
+              </span>
+              <GlassBadge dotColor="#ef4444">需人工确认</GlassBadge>
+            </div>
+          ))}
+        </div>
+        <p className="mt-3 text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">
+          高危操作只读展示，不给开关：自动批准永不放行，这是安全底线。
+        </p>
+      </GlassCard>
+    </div>
+  );
+}
+
+function VaultPage({
+  radius,
+  blur,
+  onExport,
+}: {
+  radius: number;
+  blur: number;
+  onExport: (passphrase: string) => Promise<{ filename: string; bytes: number }>;
+}) {
+  const [pin, setPin] = useState("");
+  const [unlocked, setUnlocked] = useState(false);
+  const [lockOn, setLockOn] = useState<boolean>(() => isAppLockEnabled());
+  const [webauthn, setWebauthn] = useState<string | null>(null);
+  const [passphrase, setPassphrase] = useState("");
+  const [lastBackup, setLastBackup] = useState<{ filename: string; bytes: number; at: string } | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const cardStyle = { borderRadius: `${radius}px` } as CSSProperties;
+
+  if (!unlocked) {
+    return (
+      <div>
+        <GlassCard blur={blur} style={cardStyle} className="w-full p-5">
+          <div className="text-[15px] font-semibold">保险箱</div>
+          <p className="mt-2 text-[13px] leading-relaxed text-neutral-600 dark:text-neutral-300">
+            演示 PIN：任意 4 位即可解锁，不校验、不保存、不联网。
+          </p>
+          <div className="mt-4">
+            <GlassInput
+              value={pin}
+              onValueChange={setPin}
+              type="password"
+              inputMode="numeric"
+              maxLength={4}
+              className="w-full"
+              aria-label="保险箱演示 PIN"
+            />
+          </div>
+          <div className="mt-4">
+            <GlassButton
+              size="md"
+              className="w-full"
+              onClick={() => {
+                if (pin.length === 4) setUnlocked(true);
+              }}
+            >
+              解锁
+            </GlassButton>
+          </div>
+          <p className="mt-3 text-xs text-neutral-500 dark:text-neutral-400">
+            真实应用锁在解锁后设置；此处 PIN 只是原型演示语义。
+          </p>
+        </GlassCard>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      <GlassCard blur={blur} style={cardStyle} className="w-full p-4">
+        <Switch
+          checked={lockOn}
+          onChange={(v) => {
+            setAppLockEnabled(v);
+            setLockOn(v);
+          }}
+          label="应用锁"
+          description={lockOn ? "已开启（WebAuthn + PIN 兜底）" : "未开启"}
+          color="#1C5A8C"
+        />
+        <p className="mt-2 text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">
+          应用锁用 WebAuthn（有生物识别的设备走系统生物识别）+ PIN 兜底，
+          不是系统级指纹锁。
+        </p>
+        <div className="mt-3 flex items-center gap-2">
+          <GlassButton
+            size="sm"
+            onClick={async () => {
+              const ok = await tryWebAuthnUnlock();
+              setWebauthn(
+                ok
+                  ? "本设备支持平台生物识别（WebAuthn 可用）"
+                  : "本设备未检测到平台生物识别，将走 PIN 兜底",
+              );
+            }}
+          >
+            检测生物识别
+          </GlassButton>
+          <GlassButton size="sm" onClick={() => setUnlocked(false)}>
+            锁定
+          </GlassButton>
+        </div>
+        {webauthn && <p className="mt-2 text-[13px]">{webauthn}</p>}
+      </GlassCard>
+
+      <SectionTitle>导出加密备份</SectionTitle>
+      <GlassCard blur={blur} style={cardStyle} className="w-full p-4">
+        <p className="text-[13px] leading-relaxed text-neutral-600 dark:text-neutral-300">
+          导出 .yiwei 加密备份（PBKDF2 + AES-GCM，与多端同步同一份备份）。
+          口令至少 6 位，丢了口令备份无法恢复。
+        </p>
+        <div className="mt-3">
+          <GlassInput
+            value={passphrase}
+            onValueChange={(v) => {
+              setPassphrase(v);
+              setExportError(null);
+            }}
+            type="password"
+            className="w-full"
+            aria-label="备份口令，至少 6 位"
+          />
+        </div>
+        <div className="mt-4">
+          <GlassSlideToConfirm
+            threshold={0.92}
+            disabled={passphrase.trim().length < 6}
+            pendingLabel="导出中…"
+            successLabel="已导出"
+            errorLabel="导出失败，请再滑一次"
+            resetAfter={4000}
+            onConfirm={async () => {
+              try {
+                const res = await onExport(passphrase.trim());
+                setLastBackup({
+                  filename: res.filename,
+                  bytes: res.bytes,
+                  at: new Date().toLocaleString(),
+                });
+              } catch (e) {
+                setExportError(String(e));
+                throw e;
+              }
+            }}
+            onConfirmError={() => undefined}
+          >
+            滑动确认导出加密备份
+          </GlassSlideToConfirm>
+        </div>
+        {exportError && <p className="mt-2 text-[13px] text-red-600">{exportError}</p>}
+        <p className="mt-3 text-[13px] leading-relaxed">
+          {lastBackup
+            ? `最近导出：${lastBackup.at} · ${lastBackup.filename} · ${(lastBackup.bytes / 1024).toFixed(1)} KB`
+            : "尚未在此导出过备份。"}
+        </p>
+      </GlassCard>
+    </div>
+  );
+}
+
+function SettingsPage({
+  params,
+  onParams,
+  radius,
+  blur,
+}: {
+  params: GlassParams;
+  onParams: (p: GlassParams) => void;
+  radius: number;
+  blur: number;
+}) {
+  const cardStyle = { borderRadius: `${radius}px` } as CSSProperties;
+  const set = (patch: Partial<GlassParams>) => onParams({ ...params, ...patch });
+  return (
+    <div>
+      <GlassCard blur={blur} style={cardStyle} className="w-full p-4">
+        <div className="text-[15px] font-semibold">玻璃参数</div>
+        <div className="mt-2 flex flex-col gap-1">
+          <RangeSlider
+            label="模糊"
+            value={params.blur}
+            min={0}
+            max={40}
+            step={1}
+            showValue
+            color="#1C5A8C"
+            onChange={(v) => set({ blur: Math.round(v) })}
+          />
+          <RangeSlider
+            label="饱和"
+            value={params.sat}
+            min={100}
+            max={250}
+            step={5}
+            showValue
+            color="#1C5A8C"
+            onChange={(v) => set({ sat: Math.round(v) })}
+          />
+          <RangeSlider
+            label="高光"
+            value={params.hi}
+            min={0}
+            max={2}
+            step={0.1}
+            showValue
+            color="#1C5A8C"
+            onChange={(v) => set({ hi: Math.round(v * 10) / 10 })}
+          />
+          <RangeSlider
+            label="圆角"
+            value={params.radius}
+            min={8}
+            max={40}
+            step={1}
+            showValue
+            color="#1C5A8C"
+            onChange={(v) => set({ radius: Math.round(v) })}
+          />
+        </div>
+        <p className="mt-2 text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">
+          默认值 22px / 185% / 1 / 28px。饱和与高光作用于 CSS 兜底面；
+          引擎内部饱和度为上游定值，不改。
+        </p>
+      </GlassCard>
+
+      <SectionTitle>动效速度</SectionTitle>
+      <GlassCard blur={blur} style={cardStyle} className="w-full p-4">
+        <GlassTabs
+          options={[
+            { value: "default" as const, label: "默认" },
+            { value: "quick" as const, label: "快速" },
+          ]}
+          value={params.tempo}
+          onValueChange={(v) => set({ tempo: v })}
+          aria-label="动效速度"
+          size="md"
+          className="w-full"
+        />
+        <p className="mt-2 text-xs text-neutral-500 dark:text-neutral-400">
+          快速为上游 Emil Kowalski 时序（setGlassTempo）。
+        </p>
+      </GlassCard>
+
+      <SectionTitle>外观与动效</SectionTitle>
+      <GlassCard blur={blur} style={cardStyle} className="w-full p-4">
+        <div className="flex flex-col gap-4">
+          <div className="text-[13px] leading-relaxed">
+            浅 / 深色跟随系统（引擎与本页一致）。
+          </div>
+          <Switch
+            checked={params.reducedMotion}
+            onChange={(v) => set({ reducedMotion: v })}
+            label="减动效"
+            description="只关本岛 CSS 动效；引擎弹簧跟随系统减动效设置"
+            color="#1C5A8C"
+          />
+        </div>
+        <div className="mt-4">
+          <GlassDialog>
+            <GlassDialogTrigger>恢复默认参数</GlassDialogTrigger>
+            <GlassDialogContent>
+              <GlassDialogTitle>恢复默认玻璃参数？</GlassDialogTitle>
+              <GlassDialogDescription>
+                模糊、饱和、高光、圆角与动效速度将回到 22px / 185% / 1 / 28px /
+                默认。
+              </GlassDialogDescription>
+              <GlassDialogFooter>
+                <GlassDialogClose>取消</GlassDialogClose>
+                <GlassDialogClose
+                  variant="solid"
+                  onClick={() => onParams({ ...DEFAULT_GLASS_PARAMS })}
+                >
+                  确定恢复
+                </GlassDialogClose>
+              </GlassDialogFooter>
+            </GlassDialogContent>
+          </GlassDialog>
+        </div>
+        <p className="mt-3 text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">
+          主色景泰蓝 #1C5A8C / 亮蓝 #2E7FC2 不变；包名、应用名与现有功能不动。
+        </p>
+      </GlassCard>
+    </div>
+  );
+}

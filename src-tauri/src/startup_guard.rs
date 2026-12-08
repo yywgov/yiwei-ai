@@ -62,11 +62,44 @@ pub fn show_startup_error(msg: &str) {
       }
       let vm = unsafe { jni::JavaVM::from_raw(vm_ptr) }.map_err(|e| e.to_string())?;
       let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
-      let cls = env
-        .find_class("me/yiwei/ai/YiweiStartupToast")
-        .map_err(|e| e.to_string())?;
-      let jmsg = env.new_string(msg).map_err(|e| e.to_string())?;
+      // 2026-12-08 修：不要在原生线程上直接 FindClass——JNI 规范里 FindClass
+      // 用系统类加载器，应用的类（YiweiStartupToast 在 dex 里）找不到，会抛
+      // ClassNotFoundException，兜底提示本身崩掉。改走 Activity 的类加载器
+      // （Context.getClassLoader().loadClass），它能看到应用 dex 里的类。
+      // 任何一步失败仍只记 eprintln，不 panic（本函数全程 best-effort）。
       let activity_obj = unsafe { jni::objects::JObject::from_raw(activity) };
+      let loader = env
+        .call_method(
+          &activity_obj,
+          "getClassLoader",
+          "()Ljava/lang/ClassLoader;",
+          &[],
+        )
+        .map_err(|e| {
+          let _ = env.exception_clear();
+          e.to_string()
+        })?
+        .l()
+        .map_err(|e| e.to_string())?;
+      let name = env.new_string("me.yiwei.ai.YiweiStartupToast").map_err(|e| {
+        let _ = env.exception_clear();
+        e.to_string()
+      })?;
+      let cls_obj = env
+        .call_method(
+          loader,
+          "loadClass",
+          "(Ljava/lang/String;)Ljava/lang/Class;",
+          &[jni::objects::JValue::from(&jni::objects::JObject::from(name))],
+        )
+        .map_err(|e| {
+          let _ = env.exception_clear();
+          e.to_string()
+        })?
+        .l()
+        .map_err(|e| e.to_string())?;
+      let cls = jni::objects::JClass::from(cls_obj);
+      let jmsg = env.new_string(msg).map_err(|e| e.to_string())?;
       let msg_obj: jni::objects::JObject = jmsg.into();
       env
         .call_static_method(

@@ -20,6 +20,7 @@ function localizeAccountAlias(alias: string | null | undefined): string {
 import "./styles.css";
 import "./yiwei.css";
 import { renderYiweiDashboard } from "./yiwei";
+import { mountYiweiGlass } from "./yiwei-glass/mount";
 import type {
   AccountKey,
   AccountRecord,
@@ -8160,6 +8161,14 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
 
         <div class="me-section-title">${tHtml("账号与协作")}</div>
         <div class="me-section">
+          <button id="open-yiwei-glass-btn" class="me-cell" type="button">
+            <span class="me-cell-icon">${ICON_DASHBOARD}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">${tHtml("一维玻璃看板")}</span>
+              <span class="me-cell-sub">${tHtml("总览 · 账号 · 守则 · 保险箱 · 设置（Liquid Glass）")}</span>
+            </span>
+            <span class="me-cell-arrow">›</span>
+          </button>
           <button id="open-dashboard-btn" class="me-cell" type="button">
             <span class="me-cell-icon">${ICON_DASHBOARD}</span>
             <span class="me-cell-main">
@@ -16978,6 +16987,55 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector("#open-dashboard-btn")?.addEventListener("click", () => {
     void openDashboardModal();
+  });
+  // 一维玻璃看板（Liquid Glass React 岛）：挂在 body 级 overlay，不走 modal，
+  // main.ts 的 render() 重渲染不会把它冲掉。桥只读 snapshot/state 与既有命令。
+  document.querySelector("#open-yiwei-glass-btn")?.addEventListener("click", () => {
+    mountYiweiGlass({
+      getAccounts: () => (snapshot?.accounts ?? state.accounts),
+      getAutoApprove: () => Boolean((snapshot ?? state).settings.autoApprove),
+      setAutoApprove: async (v) => {
+        const s = snapshot ?? state;
+        return callCommand("update_app_settings", {
+          minimizeToTray: s.settings.minimizeToTray,
+          globalShortcut: s.settings.globalShortcut,
+          autoApprove: v,
+          isolateSameProxyKeepAlive: s.settings.isolateSameProxyKeepAlive,
+          maxWarmDesktopViews: s.settings.maxWarmDesktopViews ?? 10,
+          idleReclaimMins: s.settings.idleReclaimMins ?? 30,
+          silentSyncIntervalMins: s.settings.silentSyncIntervalMins ?? 15,
+          enableProtocolTransport: s.settings.enableProtocolTransport ?? true,
+          uiZoomPercent: s.settings.uiZoomPercent,
+          replyNotificationEnabled: s.settings.replyNotificationEnabled ?? true,
+          replySoundEnabled: s.settings.replySoundEnabled ?? true,
+          replySoundPreset: s.settings.replySoundPreset,
+          replySoundVolume: s.settings.replySoundVolume ?? 85,
+          replySoundCustomName: s.settings.replySoundCustomName ?? null,
+          replySoundCustomDataUrl: s.settings.replySoundCustomDataUrl ?? null,
+          clearReplySoundCustom: false,
+          notifyOnlyWhenBackground: Boolean(s.settings.notifyOnlyWhenBackground),
+        });
+      },
+      refreshQuota: () => callCommand("trigger_quota_sync"),
+      exportBackup: async (passphrase) => {
+        const s = snapshot ?? state;
+        const res = await invoke<ExportSyncBundleResponse>("export_sync_bundle", {
+          passphrase,
+          includeProxy: false,
+          accountKeys: s.accounts.map((a) => `${a.providerId}:${a.uuid}`),
+        });
+        const blob = new Blob([res.bundleJson], { type: "application/json;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = res.filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        return { filename: res.filename, bytes: res.bundleJson.length };
+      },
+    });
   });
   document.querySelector("#open-custom-provider-btn")?.addEventListener("click", () => {
     void openCustomProviderModal();

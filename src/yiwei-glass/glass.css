@@ -1,0 +1,174 @@
+@import "tailwindcss";
+
+/* 一维AI 玻璃岛（React 19 岛）专用样式。只作用于 #yiwei-glass-root 内。
+   Tailwind v4 的 preflight 在 @layer base 里，App 现有手写 CSS 是无层样式，
+   按层叠规则无层样式优先，因此现有界面不受 preflight 影响。
+   玻璃后的背景只用纯色扁平色块（上游规则：无渐变、无图、无 SVG、无 CSS filter），
+   供 WebGL2 引擎折射；无 WebGL2 时各组件自带纯 CSS 磨砂样子。 */
+
+#yiwei-glass-root {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+}
+
+.yg-root {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: #eef2f5;
+  color: #1c2733;
+  font-family: inherit;
+}
+
+@media (prefers-color-scheme: dark) {
+  .yg-root {
+    background: #10181f;
+    color: #e8eef2;
+  }
+}
+
+/* 扁平色块背景：给玻璃折射用的纯色 DOM，不用渐变/图片 */
+.yg-backdrop {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.yg-backdrop i {
+  position: absolute;
+  display: block;
+  border-radius: 28px;
+}
+
+.yg-backdrop i:nth-child(1) {
+  width: 180px;
+  height: 180px;
+  left: -40px;
+  top: 90px;
+  background: #1c5a8c;
+}
+
+.yg-backdrop i:nth-child(2) {
+  width: 120px;
+  height: 120px;
+  right: -30px;
+  top: 260px;
+  background: #2e7fc2;
+}
+
+.yg-backdrop i:nth-child(3) {
+  width: 90px;
+  height: 90px;
+  left: 55%;
+  top: 640px;
+  background: #d9a441;
+}
+
+.yg-backdrop i:nth-child(4) {
+  width: 150px;
+  height: 90px;
+  right: 12%;
+  top: 900px;
+  background: #7c5da6;
+}
+
+.yg-header {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: calc(10px + env(safe-area-inset-top, 0px)) 16px 8px;
+}
+
+.yg-main {
+  position: relative;
+  z-index: 1;
+  flex: 1;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 4px 16px 0;
+  /* 修正①：底部留出与标签栏等高的安全间距（标签栏高约 76px + 安全区），
+     避免标签栏压住“本周用量”星期字与健康分清单后两行。 */
+  padding-bottom: calc(96px + env(safe-area-inset-bottom, 0px));
+  scrollbar-width: thin;
+}
+
+/* 视图切入：.5s cubic-bezier(.22,1,.36,1) */
+.yg-page-enter {
+  animation: yg-enter 0.5s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes yg-enter {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .yg-page-enter {
+    animation: none;
+  }
+}
+
+/* 设置页手动减动效开关：只关本岛 CSS 动效；引擎弹簧跟随系统减动效设置 */
+.yg-root[data-reduced-motion="1"] .yg-page-enter {
+  animation: none;
+}
+
+.yg-tabbar {
+  position: absolute;
+  z-index: 3;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  justify-content: center;
+  padding: 8px 12px calc(10px + env(safe-area-inset-bottom, 0px));
+  pointer-events: none;
+}
+
+.yg-tabbar > * {
+  pointer-events: auto;
+}
+
+.yg-notice {
+  position: absolute;
+  z-index: 4;
+  left: 16px;
+  right: 16px;
+  bottom: calc(92px + env(safe-area-inset-bottom, 0px));
+  padding: 10px 14px;
+  border-radius: 14px;
+  background: rgb(28 90 140 / 0.92);
+  color: #fff;
+  font-size: 13px;
+  line-height: 1.5;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.25);
+}
+
+/* CSS 兜底面：无 WebGL2 时的磨砂卡片（组件自带 fallback 之外，本岛自有面板也用它） */
+.yg-fallback-card {
+  border: 1px solid rgb(0 0 0 / 0.08);
+  border-radius: var(--yg-radius, 28px);
+  background: rgb(255 255 255 / calc(0.35 * var(--yg-hi, 1) + 0.25));
+  backdrop-filter: blur(var(--yg-blur, 22px)) saturate(var(--yg-sat, 185%));
+  -webkit-backdrop-filter: blur(var(--yg-blur, 22px)) saturate(var(--yg-sat, 185%));
+}
+
+@media (prefers-color-scheme: dark) {
+  .yg-fallback-card {
+    border-color: rgb(255 255 255 / 0.12);
+    background: rgb(16 24 31 / 0.55);
+  }
+}

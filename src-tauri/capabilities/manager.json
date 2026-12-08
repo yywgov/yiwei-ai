@@ -147,6 +147,7 @@
     "allow-yiwei-auto-approve-check",
     "allow-yiwei-backup-encrypt",
     "allow-yiwei-backup-decrypt",
-    "allow-yiwei-export-diagnostics"
+    "allow-yiwei-export-diagnostics",
+    "notification:default"
   ]
 }
