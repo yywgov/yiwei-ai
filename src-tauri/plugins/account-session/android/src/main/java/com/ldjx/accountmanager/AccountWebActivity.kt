@@ -1,11 +1,13 @@
 package me.yiwei.ai
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.DownloadManager
 import android.content.ActivityNotFoundException
 import android.content.ContentValues
 import android.content.Intent
 import android.content.MutableContextWrapper
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
@@ -47,11 +49,14 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
+import androidx.webkit.ProxyConfig
+import androidx.webkit.ProxyController
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import org.json.JSONObject
@@ -61,6 +66,8 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.URL
 import java.net.URLDecoder
 import java.util.UUID
@@ -70,6 +77,9 @@ import java.util.concurrent.atomic.AtomicLong
 class AccountWebActivity : AppCompatActivity() {
 
     private lateinit var headerTitleView: TextView
+    private lateinit var backBtn: Button
+    private lateinit var refreshBtn: Button
+    private lateinit var closePopupBtn: Button
     private lateinit var mainWebContainer: FrameLayout
     private lateinit var loadingView: ProgressBar
     private lateinit var popupOverlayRoot: LinearLayout
@@ -79,6 +89,9 @@ class AccountWebActivity : AppCompatActivity() {
     private lateinit var downloadBannerText: TextView
     private lateinit var downloadOpenBtn: Button
     private lateinit var downloadDirBtn: Button
+    private lateinit var fullscreenContainer: FrameLayout
+    private var customView: View? = null
+    private var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
     private var currentSpec: AndroidAccountSessionSpec? = null
     private var mainWebView: WebView? = null
@@ -89,6 +102,8 @@ class AccountWebActivity : AppCompatActivity() {
     private var closingFromManager: Boolean = false
     private var capturedIdentityHint: String? = null
     private var pendingFilePathCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingWebPermissionRequest: PermissionRequest? = null
+    private var pendingWebPermissionAllowedResources: Array<String>? = null
     private val uiHandler = Handler(Looper.getMainLooper())
     private var identityProbeRunnable: Runnable? = null
     private var probeAwaitingConfirm: Boolean = false
@@ -102,6 +117,7 @@ class AccountWebActivity : AppCompatActivity() {
     private var lastDownloadedUri: Uri? = null
     private var lastDownloadedMime: String = "*/*"
     private var lastDownloadedFallbackDir: File? = null
+    private var proxyOverrideApplied: Boolean = false
 
     private data class BlobInitMeta(
         val generation: Long,
@@ -147,28 +163,52 @@ class AccountWebActivity : AppCompatActivity() {
         callback.onReceiveValue(uris)
     }
 
+    private val mediaPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ ->
+        val req = pendingWebPermissionRequest ?: return@registerForActivityResult
+        val targetResources = pendingWebPermissionAllowedResources ?: emptyArray()
+        pendingWebPermissionRequest = null
+        pendingWebPermissionAllowedResources = null
+        val granted = targetResources.filter { res ->
+            when (res) {
+                PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID -> true
+                PermissionRequest.RESOURCE_AUDIO_CAPTURE ->
+                    ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                PermissionRequest.RESOURCE_VIDEO_CAPTURE ->
+                    ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                else -> false
+            }
+        }.toTypedArray()
+        if (granted.isNotEmpty()) {
+            runCatching { req.grant(granted) }.onFailure { runCatching { req.deny() } }
+        } else {
+            runCatching { req.deny() }
+        }
+    }
+
     companion object {
         private const val QUOTA_HOOK_INIT_SCRIPT = """
             (() => {
               try {
                 if (location.protocol !== 'https:') return;
                 if (window !== window.top) return;
-                if (window.__maamNetHooked) return;
-                window.__maamNetHooked = true;
+                if (window.__yiweiNetHooked) return;
+                window.__yiweiNetHooked = true;
                 const initHost = (location.hostname || '').toLowerCase();
-                const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com');
+                const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im') || initHost === 'doubao.com' || initHost.endsWith('.doubao.com');
                 const setQuota = (text, pct) => {
                   if (!text) return;
                   const cleanPct = typeof pct === 'number' && Number.isFinite(pct)
                     ? Math.max(0, Math.min(100, Math.round(pct)))
                     : null;
                   const obj = { text: String(text).slice(0, 48), pct: cleanPct };
-                  window.__maamQuota = obj;
+                  window.__yiweiQuota = obj;
                   try { localStorage.setItem('__yiwei_cached_quota__', JSON.stringify(obj)); } catch (_) {}
                 };
                 const saveDetail = (detail) => {
                   if (!detail || !detail.planLabel) return;
-                  window.__maamQuotaDetail = detail;
+                  window.__yiweiQuotaDetail = detail;
                   try { localStorage.setItem('__yiwei_cached_quota_detail_v2__', JSON.stringify(detail)); } catch (_) {}
                   const rem = typeof detail.planUsedPercent === 'number'
                     ? Math.max(0, Math.min(100, 100 - detail.planUsedPercent))
@@ -343,17 +383,17 @@ class AccountWebActivity : AppCompatActivity() {
                     extraUsedPercent
                   };
                 };
-                window.__maamMapSub = mapSub;
-                window.__maamSaveDetail = saveDetail;
-                window.__maamRefreshHarkQuota = async (force) => {
-                  if (window.__maamQuotaInflight) return;
+                window.__yiweiMapSub = mapSub;
+                window.__yiweiSaveDetail = saveDetail;
+                window.__yiweiRefreshHarkQuota = async (force) => {
+                  if (window.__yiweiQuotaInflight) return;
                   const now = Date.now();
-                  if (!force && window.__maamQuotaFetchedAt && now - window.__maamQuotaFetchedAt < 90000) return;
+                  if (!force && window.__yiweiQuotaFetchedAt && now - window.__yiweiQuotaFetchedAt < 90000) return;
                   const curHost = (location.hostname || '').toLowerCase();
                   if (curHost !== 'app.hark.com' && !curHost.endsWith('.hark.com')) return;
-                  window.__maamQuotaInflight = true;
+                  window.__yiweiQuotaInflight = true;
                   try {
-                    const fetchFn = window.__maamOrigFetch || window.fetch;
+                    const fetchFn = window.__yiweiOrigFetch || window.fetch;
                     const res = await fetchFn.call(window, '/api/billing/summary', {
                       credentials: 'include',
                       headers: { Accept: 'application/json' }
@@ -362,11 +402,11 @@ class AccountWebActivity : AppCompatActivity() {
                       const data = await res.json();
                       const mapped = mapHarkSub(data);
                       if (mapped) {
-                        window.__maamQuotaFetchedAt = Date.now();
+                        window.__yiweiQuotaFetchedAt = Date.now();
                         saveDetail(mapped);
                       }
                     }
-                    if (!window.__maamApiEmail) {
+                    if (!window.__yiweiApiEmail) {
                       try {
                         const profRes = await fetchFn.call(window, '/api/profile', {
                           credentials: 'include',
@@ -375,14 +415,14 @@ class AccountWebActivity : AppCompatActivity() {
                         if (profRes && profRes.ok) {
                           const prof = await profRes.json();
                           if (prof && typeof prof.email === 'string' && prof.email.includes('@')) {
-                            window.__maamApiEmail = prof.email.trim().toLowerCase();
+                            window.__yiweiApiEmail = prof.email.trim().toLowerCase();
                           }
                         }
                       } catch (_) {}
                     }
                   } catch (_) {
                   } finally {
-                    window.__maamQuotaInflight = false;
+                    window.__yiweiQuotaInflight = false;
                   }
                 };
                 const inspectNode = (node, depth, skipSub) => {
@@ -392,7 +432,7 @@ class AccountWebActivity : AppCompatActivity() {
                     return;
                   }
                   if (typeof node.email === 'string' && /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(node.email.trim())) {
-                    window.__maamApiEmail = node.email.trim().toLowerCase();
+                    window.__yiweiApiEmail = node.email.trim().toLowerCase();
                   }
                   let nextSkipSub = Boolean(skipSub);
                   if (!nextSkipSub) {
@@ -442,21 +482,21 @@ class AccountWebActivity : AppCompatActivity() {
                 if (isPrimaryHost) {
                   const origFetch = window.fetch;
                   if (typeof origFetch === 'function') {
-                    window.__maamOrigFetch = origFetch;
+                    window.__yiweiOrigFetch = origFetch;
                     window.fetch = function(...args) {
                       const reqUrl = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
                       const p = origFetch.apply(this, args);
                       p.then((res) => {
                         try {
                           const ct = (res.headers && res.headers.get('content-type')) || '';
-                          if (ct.includes('json') || ct.includes('text')) {
+                          if (!ct.includes('event-stream') && !ct.includes('ndjson') && !ct.includes('stream') && (ct.includes('json') || ct.includes('text'))) {
                             res.clone().text().then(inspectText).catch(() => {});
                           }
                           if (reqUrl.includes('/api/messages') && initHost.endsWith('hark.com')) {
-                            clearTimeout(window.__maamPostHarkChatTimer);
-                            window.__maamPostHarkChatTimer = setTimeout(() => {
-                              if (typeof window.__maamRefreshHarkQuota === 'function') {
-                                window.__maamRefreshHarkQuota(true);
+                            clearTimeout(window.__yiweiPostHarkChatTimer);
+                            window.__yiweiPostHarkChatTimer = setTimeout(() => {
+                              if (typeof window.__yiweiRefreshHarkQuota === 'function') {
+                                window.__yiweiRefreshHarkQuota(true);
                               }
                             }, 6000);
                           }
@@ -466,7 +506,8 @@ class AccountWebActivity : AppCompatActivity() {
                     };
                   }
                   const OrigWS = window.WebSocket;
-                  if (typeof OrigWS === 'function') {
+                  const skipWsHook = initHost === 'muse.ai' || initHost.endsWith('.muse.ai');
+                  if (!skipWsHook && typeof OrigWS === 'function') {
                     window.WebSocket = new Proxy(OrigWS, {
                       construct(target, args, newTarget) {
                         const ws = Reflect.construct(target, args, newTarget);
@@ -478,8 +519,8 @@ class AccountWebActivity : AppCompatActivity() {
                     });
                   }
                 }
-                if (!window.__maamDownloadNameHooked) {
-                  window.__maamDownloadNameHooked = true;
+                if (!window.__yiweiDownloadNameHooked) {
+                  window.__yiweiDownloadNameHooked = true;
                   document.addEventListener('click', (ev) => {
                     try {
                       const a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
@@ -487,7 +528,7 @@ class AccountWebActivity : AppCompatActivity() {
                       const dl = a.getAttribute('download');
                       const href = a.href || a.getAttribute('href') || '';
                       if (dl !== null || href.startsWith('blob:') || href.startsWith('data:')) {
-                        window.__maamLastDownload = { url: href, name: (dl || '').trim(), ts: Date.now() };
+                        window.__yiweiLastDownload = { url: href, name: (dl || '').trim(), ts: Date.now() };
                       }
                     } catch (_) {}
                   }, true);
@@ -496,7 +537,7 @@ class AccountWebActivity : AppCompatActivity() {
             })();
         """
 
-        private const val ANDROID_DOWNLOAD_BRIDGE_NAME = "__maamAndroidDownload"
+        private const val ANDROID_DOWNLOAD_BRIDGE_NAME = "__yiweiAndroidDownload"
         private const val MAX_BLOB_DOWNLOAD_BYTES = 256L * 1024L * 1024L
 
         private val DOWNLOAD_HINT_EXTENSIONS = setOf(
@@ -605,14 +646,14 @@ class AccountWebActivity : AppCompatActivity() {
         private const val IDENTITY_PROBE_SCRIPT = QUOTA_HOOK_INIT_SCRIPT + """
             (() => {
               try {
-                if (!window.__maamHooked) {
-                  window.__maamHooked = true;
+                if (!window.__yiweiHooked) {
+                  window.__yiweiHooked = true;
                   const saveVal = (el) => {
                     if (!el || typeof el.value !== 'string') return;
                     const v = el.value.trim();
                     if (/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(v)) {
-                      window.__maamTyped = v.toLowerCase();
-                      try { sessionStorage.setItem('__yiwei_typed_identity__', window.__maamTyped); } catch (_) {}
+                      window.__yiweiTyped = v.toLowerCase();
+                      try { sessionStorage.setItem('__yiwei_typed_identity__', window.__yiweiTyped); } catch (_) {}
                     }
                   };
                   document.addEventListener('input', (e) => saveVal(e.target), true);
@@ -621,16 +662,16 @@ class AccountWebActivity : AppCompatActivity() {
                 document.querySelectorAll('input').forEach((el) => {
                   const v = (el.value || '').trim();
                   if (/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(v)) {
-                    window.__maamTyped = v.toLowerCase();
-                    try { sessionStorage.setItem('__yiwei_typed_identity__', window.__maamTyped); } catch (_) {}
+                    window.__yiweiTyped = v.toLowerCase();
+                    try { sessionStorage.setItem('__yiwei_typed_identity__', window.__yiweiTyped); } catch (_) {}
                   }
                 });
-                let typed = window.__maamTyped || '';
+                let typed = window.__yiweiTyped || '';
                 try { typed = typed || sessionStorage.getItem('__yiwei_typed_identity__') || ''; } catch (_) {}
                 const host = (location.hostname || '').toLowerCase();
                 const path = (location.pathname || '').toLowerCase();
-                const isCustom = Boolean(window.__maamIsCustom);
-                const customHost = (window.__maamCustomHost || '').toLowerCase();
+                const isCustom = Boolean(window.__yiweiIsCustom);
+                const customHost = (window.__yiweiCustomHost || '').toLowerCase();
                 const matchesDomain = (h, d) => Boolean(d) && (h === d || h.endsWith('.' + d));
                 const baseDomain = (h) => {
                   const parts = (h || '').split('.').filter(Boolean);
@@ -639,7 +680,7 @@ class AccountWebActivity : AppCompatActivity() {
                 const customBase = isCustom ? baseDomain(customHost) : '';
                 const isPrimary = isCustom
                   ? (matchesDomain(host, customHost) || matchesDomain(host, customBase))
-                  : (host === 'muse.ai' || host.endsWith('.muse.ai') || host === 'app.hark.com' || host.endsWith('.hark.com'));
+                  : (host === 'muse.ai' || host.endsWith('.muse.ai') || host === 'app.hark.com' || host.endsWith('.hark.com') || host === 'cue.im' || host.endsWith('.cue.im') || host === 'manus.im' || host.endsWith('.manus.im') || host === 'doubao.com' || host.endsWith('.doubao.com'));
                 const isExternalLoginHost =
                   host === 'meta.com' || host.endsWith('.meta.com') ||
                   host === 'facebook.com' || host.endsWith('.facebook.com') ||
@@ -654,8 +695,8 @@ class AccountWebActivity : AppCompatActivity() {
                     matchesDomain(host, 'accounts.google.com')
                   ));
                 const makeLoggedOut = () => {
-                  window.__maamQuota = null;
-                  window.__maamQuotaDetail = null;
+                  window.__yiweiQuota = null;
+                  window.__yiweiQuotaDetail = null;
                   try {
                     localStorage.removeItem('__yiwei_cached_quota__');
                     localStorage.removeItem('__yiwei_cached_quota_detail_v2__');
@@ -689,23 +730,98 @@ class AccountWebActivity : AppCompatActivity() {
                 if (!isPrimary) {
                   return makeLoading();
                 }
-                if (/^\/(login|signin|signup|auth)\b/.test(path)) {
-                  return makeLoggedOut();
+                if (host === 'cue.im' || host.endsWith('.cue.im')) {
+                  const hasCueTok = /(?:^|;\s*)(?:cue_session_id|session_id)=[^;]+/.test(document.cookie || '');
+                  if (path === '/' || path === '') {
+                    if (!hasCueTok) {
+                      location.replace('/login?from=desktop&type=signIn&desktopAgents=1&redirectUrl=' + encodeURIComponent('https://cue.im/login-success?desktopAgents=1&agentsScheme=cue'));
+                      return makeLoggedOut();
+                    }
+                    location.replace('/login-success?desktopAgents=1&agentsScheme=cue');
+                    return makeLoading();
+                  }
                 }
-                if (!hasChatComposer && !/^\/(settings|profile|account)\b/.test(path) && hasVisibleLoginInput()) {
+                if (/^\/(login|signin|signup|auth|sso|verify-phone)(?:\/|$)/.test(path)) {
                   return makeLoggedOut();
                 }
                 const bodyText = (document.body && document.body.innerText) || '';
-                if (!hasChatComposer && /登录或创建账户|Log in or sign up|Sign in to|登录以继续|通过 Google 继续|Continue with Google|通过 Apple 继续|Continue with Apple/i.test(bodyText)) {
-                  return makeLoggedOut();
+                const isDomLoginSuspected =
+                  (!hasChatComposer && !/^\/(settings|profile|account)\b/.test(path) && hasVisibleLoginInput()) ||
+                  (!hasChatComposer && /登录或创建账户|Log in or sign up|Sign in to|登录以继续|通过 Google 继续|Continue with Google|通过 Apple 继续|Continue with Apple/i.test(bodyText));
+                if (isDomLoginSuspected) {
+                  if (host.endsWith('muse.ai')) {
+                    const mState = window.__yiweiMuseAuth || (window.__yiweiMuseAuth = { status: 'unknown', checkedAt: 0, inflight: false });
+                    const nowMuseTs = Date.now();
+                    if (!mState.inflight && (!mState.checkedAt || nowMuseTs - mState.checkedAt > 8000)) {
+                      mState.inflight = true;
+                      const fetchFn = window.__yiweiOrigFetch || window.fetch;
+                      fetchFn.call(window, '/api/auth/check', {
+                        method: 'POST',
+                        credentials: 'include',
+                        cache: 'no-store'
+                      }).then(r => {
+                        mState.checkedAt = Date.now();
+                        if (r && (r.status === 401 || r.status === 403)) {
+                          mState.status = 'invalid';
+                        } else if (r && r.ok) {
+                          mState.status = 'ok';
+                        }
+                      }).catch(() => {
+                        mState.checkedAt = Date.now();
+                      }).finally(() => {
+                        mState.inflight = false;
+                      });
+                    }
+                    if (mState.status === 'invalid') {
+                      return makeLoggedOut();
+                    }
+                    if (mState.status !== 'ok') {
+                      return makeLoading();
+                    }
+                  } else {
+                    return makeLoggedOut();
+                  }
                 }
                 if (document.readyState !== 'complete') {
                   return makeLoading();
                 }
+                if (host === 'doubao.com' || host.endsWith('.doubao.com')) {
+                  const dbState = window.__yiweiDoubaoAuth || (window.__yiweiDoubaoAuth = { status: 'unknown', checkedAt: 0, inflight: false, name: '', avatar: '' });
+                  const nowTs = Date.now();
+                  if (!dbState.inflight && (!dbState.checkedAt || nowTs - dbState.checkedAt > 8000)) {
+                    dbState.inflight = true;
+                    const fetchFn = window.__yiweiOrigFetch || window.fetch;
+                    fetchFn.call(window, 'https://www.doubao.com/passport/account/info/v2/?aid=1068172', {
+                      credentials: 'include',
+                      cache: 'no-store'
+                    }).then(r => (r && r.ok ? r.json() : null)).then(j => {
+                      dbState.checkedAt = Date.now();
+                      const uid = j && j.data && j.data.user_id_str ? String(j.data.user_id_str).trim() : '';
+                      if (j && j.message === 'success' && uid) {
+                        dbState.status = 'ok';
+                        dbState.name = String(j.data.screen_name || j.data.name || j.data.mobile || '').trim();
+                        dbState.avatar = String(j.data.avatar_url || '').trim();
+                      } else {
+                        dbState.status = 'invalid';
+                      }
+                    }).catch(() => {
+                      dbState.checkedAt = Date.now();
+                    }).finally(() => {
+                      dbState.inflight = false;
+                    });
+                  }
+                  if (dbState.status === 'invalid') {
+                    return makeLoggedOut();
+                  }
+                  if (dbState.status !== 'ok') {
+                    return makeLoading();
+                  }
+                  return JSON.stringify({ auth: true, loggedOut: false, typed: dbState.name || typed, email: '', avatar: dbState.avatar || '', quotaText: '', quotaPct: null, quotaDetail: '' });
+                }
                 const bad = /^(support|privacy|help|legal|press|noreply|no-reply|info|security|contact|abuse|feedback|sales|terms)@/i;
                 const re = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
                 const candidates = [];
-                if (window.__maamApiEmail) candidates.push(window.__maamApiEmail);
+                if (window.__yiweiApiEmail) candidates.push(window.__yiweiApiEmail);
                 document.querySelectorAll('[data-email],[aria-label*="@"],[title*="@"],a[href^="mailto:"]').forEach((el) => {
                   const raw = (el.getAttribute('data-email') || el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('href') || '').replace(/^mailto:/i, '');
                   const m = raw.match(re);
@@ -749,33 +865,58 @@ class AccountWebActivity : AppCompatActivity() {
                   }
                   return '';
                 };
-                if ((host === 'muse.ai' || host.endsWith('.muse.ai')) && !window.__maamQuotaInflight && (!window.__maamQuotaFetchedAt || Date.now() - window.__maamQuotaFetchedAt > 90000)) {
+                if ((host === 'cue.im' || host.endsWith('.cue.im') || host === 'manus.im' || host.endsWith('.manus.im')) && !window.__yiweiApiEmail && !window.__yiweiCueIdInflight) {
+                  window.__yiweiCueIdInflight = true;
+                  const fetchFn = window.__yiweiOrigFetch || window.fetch;
+                  const mTok = (document.cookie || '').match(/(?:^|;\s*)(?:cue_session_id|session_id)=([^;]+)/);
+                  const tok = mTok ? decodeURIComponent(mTok[1]).trim() : '';
+                  Promise.resolve(tok ? fetchFn.call(window, 'https://api.manus.im/user.v1.UserService/UserInfo', {
+                    method: 'POST',
+                    credentials: 'include',
+                    cache: 'no-store',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      'Connect-Protocol-Version': '1',
+                      'x-product-name': 'manus-agents',
+                      'x-client-type': 'web',
+                      authorization: 'Bearer ' + tok
+                    },
+                    body: '{}'
+                  }) : null).then(r => (r && r.ok ? r.json() : null)).then(j => {
+                    if (j && typeof j.email === 'string' && j.email.includes('@')) {
+                      window.__yiweiApiEmail = j.email.trim().toLowerCase();
+                    }
+                  }).catch(() => {}).finally(() => {
+                    window.__yiweiCueIdInflight = false;
+                  });
+                }
+                if ((host === 'muse.ai' || host.endsWith('.muse.ai')) && !window.__yiweiQuotaInflight && (!window.__yiweiQuotaFetchedAt || Date.now() - window.__yiweiQuotaFetchedAt > 90000)) {
                   const tpGlobal = globalThis.TURBOPACK;
                   if (tpGlobal && !Array.isArray(tpGlobal) && typeof tpGlobal.push === 'function') {
-                    window.__maamQuotaInflight = true;
+                    window.__yiweiQuotaInflight = true;
                     (async () => {
                       try {
-                        if (!window.__maamTp) {
-                          tpGlobal.push(['__yiwei_init__', 999999991, (ctx) => { window.__maamTp = ctx; }]);
+                        if (!window.__yiweiTp) {
+                          tpGlobal.push(['__yiwei_init__', 999999991, (ctx) => { window.__yiweiTp = ctx; }]);
                           tpGlobal.push(['__yiwei_run__', { otherChunks: [], runtimeModuleIds: [999999991] }]);
                         }
-                        const tp = window.__maamTp;
+                        const tp = window.__yiweiTp;
                         if (!tp) return;
-                        if (!window.__maamSubActionId && !window.__maamScriptsScanned) {
-                          window.__maamScriptsScanned = true;
-                          const fetchFn = window.__maamOrigFetch || window.fetch;
+                        if (!window.__yiweiSubActionId && !window.__yiweiScriptsScanned) {
+                          window.__yiweiScriptsScanned = true;
+                          const fetchFn = window.__yiweiOrigFetch || window.fetch;
                           for (const sc of document.querySelectorAll('script[src*="/_next/static/"]')) {
                             if (!sc.src) continue;
                             try {
                               const txt = await fetchFn.call(window, sc.src, { cache: 'force-cache' }).then((r) => r.text());
                               const mPre = txt.match(/\.A\((\d+)\)\.then\(\(\{preloadHatchSettingsData\b/);
-                              if (mPre) window.__maamPreloadModId = parseInt(mPre[1], 10);
+                              if (mPre) window.__yiweiPreloadModId = parseInt(mPre[1], 10);
                               const mAct = txt.match(/createServerReference\)\("([0-9a-f]{32,64})"[^)]*"fetchSubscriptionAction"\)/);
-                              if (mAct) window.__maamSubActionId = mAct[1];
+                              if (mAct) window.__yiweiSubActionId = mAct[1];
                             } catch (_) {}
                           }
                         }
-                        if (window.__maamPreloadModId && !window.__maamSubActionId && typeof tp.A === 'function') {
+                        if (window.__yiweiPreloadModId && !window.__yiweiSubActionId && typeof tp.A === 'function') {
                           const origPush = tpGlobal.push.bind(tpGlobal);
                           tpGlobal.push = (...items) => {
                             for (const ch of items) {
@@ -784,13 +925,13 @@ class AccountWebActivity : AppCompatActivity() {
                                 if (typeof ch[i] === 'function') {
                                   const src = String(ch[i]);
                                   const m = src.match(/createServerReference\)\("([0-9a-f]{32,64})"[^)]*"fetchSubscriptionAction"\)/);
-                                  if (m) window.__maamSubActionId = m[1];
+                                  if (m) window.__yiweiSubActionId = m[1];
                                 }
                               }
                             }
                             return origPush(...items);
                           };
-                          await tp.A(window.__maamPreloadModId).catch(() => {});
+                          await tp.A(window.__yiweiPreloadModId).catch(() => {});
                         }
                         let callServerFn = null;
                         if (tp.c && typeof tp.c.values === 'function') {
@@ -801,34 +942,34 @@ class AccountWebActivity : AppCompatActivity() {
                             }
                           }
                         }
-                        const aid = window.__maamSubActionId || '40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63';
-                        if (callServerFn && aid && typeof window.__maamMapSub === 'function') {
+                        const aid = window.__yiweiSubActionId || '40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63';
+                        if (callServerFn && aid && typeof window.__yiweiMapSub === 'function') {
                           const res = await callServerFn(aid, [{ includeAgreement: true }]);
-                          const mapped = window.__maamMapSub(res);
+                          const mapped = window.__yiweiMapSub(res);
                           if (mapped) {
-                            window.__maamQuotaFetchedAt = Date.now();
-                            if (typeof window.__maamSaveDetail === 'function') {
-                              window.__maamSaveDetail(mapped);
+                            window.__yiweiQuotaFetchedAt = Date.now();
+                            if (typeof window.__yiweiSaveDetail === 'function') {
+                              window.__yiweiSaveDetail(mapped);
                             } else {
-                              window.__maamQuotaDetail = mapped;
+                              window.__yiweiQuotaDetail = mapped;
                               try { localStorage.setItem('__yiwei_cached_quota_detail_v2__', JSON.stringify(mapped)); } catch (_) {}
                             }
                           }
                         }
                       } catch (_) {
                       } finally {
-                        window.__maamQuotaInflight = false;
+                        window.__yiweiQuotaInflight = false;
                       }
                     })();
                   }
                 }
-                if ((host === 'app.hark.com' || host.endsWith('.hark.com')) && typeof window.__maamRefreshHarkQuota === 'function') {
-                  window.__maamRefreshHarkQuota(false);
+                if ((host === 'app.hark.com' || host.endsWith('.hark.com')) && typeof window.__yiweiRefreshHarkQuota === 'function') {
+                  window.__yiweiRefreshHarkQuota(false);
                 }
                 let qText = isCustom ? '' : '正在同步额度…';
                 let qPct = -1;
                 let qDetailStr = '';
-                let dObj = isCustom ? null : (window.__maamQuotaDetail || null);
+                let dObj = isCustom ? null : (window.__yiweiQuotaDetail || null);
                 if (!isCustom && !dObj) {
                   try {
                     const cached = localStorage.getItem('__yiwei_cached_quota_detail_v2__');
@@ -869,7 +1010,7 @@ class AccountWebActivity : AppCompatActivity() {
                           extraSubtext: null,
                           extraUsedPercent: null
                         };
-                    if (typeof window.__maamSaveDetail === 'function') window.__maamSaveDetail(dObj);
+                    if (typeof window.__yiweiSaveDetail === 'function') window.__yiweiSaveDetail(dObj);
                   }
                 }
                 if ((!dObj || !dObj.planLabel) && host.endsWith('hark.com')) {
@@ -892,19 +1033,19 @@ class AccountWebActivity : AppCompatActivity() {
                           extraSubtext: null,
                           extraUsedPercent: null
                         };
-                        if (typeof window.__maamSaveDetail === 'function') window.__maamSaveDetail(dObj);
+                        if (typeof window.__yiweiSaveDetail === 'function') window.__yiweiSaveDetail(dObj);
                         break;
                       }
                     }
                   }
                 }
                 if (!isCustom && dObj && dObj.planLabel) {
-                  window.__maamQuotaDetail = dObj;
+                  window.__yiweiQuotaDetail = dObj;
                   qText = dObj.planValue || dObj.planLabel;
                   if (typeof dObj.planUsedPercent === 'number') qPct = Math.max(0, 100 - dObj.planUsedPercent);
                   qDetailStr = JSON.stringify(dObj);
                 } else if (!isCustom) {
-                  let qObj = window.__maamQuota || null;
+                  let qObj = window.__yiweiQuota || null;
                   if (!qObj) {
                     try {
                       const cachedQ = localStorage.getItem('__yiwei_cached_quota__');
@@ -912,7 +1053,7 @@ class AccountWebActivity : AppCompatActivity() {
                     } catch (_) {}
                   }
                   if (qObj && qObj.text) {
-                    window.__maamQuota = qObj;
+                    window.__yiweiQuota = qObj;
                     qText = qObj.text;
                     if (typeof qObj.pct === 'number') qPct = qObj.pct;
                   }
@@ -933,6 +1074,7 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        AccountSessionLanguage.init(this)
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         AccountSessionCoordinator.attachActivity(this)
@@ -946,6 +1088,10 @@ class AccountWebActivity : AppCompatActivity() {
             this,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
+                    if (customView != null) {
+                        hideFullscreenCustomView()
+                        return
+                    }
                     if (popupWebView != null) {
                         destroyPopupWebView()
                         return
@@ -976,6 +1122,10 @@ class AccountWebActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        val proxyRaw = currentSpec?.proxyUrl?.trim().orEmpty()
+        if (proxyRaw.isNotEmpty() && !proxyOverrideApplied) {
+            applyAndroidProxyIfNeeded(proxyRaw) {}
+        }
         mainWebView?.onResume()
         popupWebView?.onResume()
         if (mainInputEnabled) currentSpec?.let(::startIdentityProbeLoop)
@@ -991,7 +1141,9 @@ class AccountWebActivity : AppCompatActivity() {
     override fun onDestroy() {
         val spec = currentSpec
         cancelDownloadBannerTimer()
+        cancelPendingWebPermissionRequest()
         releaseSessionViews()
+        clearAndroidProxyOverride()
         downloadExecutor.shutdownNow()
         AccountSessionCoordinator.detachActivity(this)
         if (!closingFromManager && isFinishing && spec != null) {
@@ -1037,8 +1189,7 @@ class AccountWebActivity : AppCompatActivity() {
             )
         }
 
-        val backBtn = Button(this).apply {
-            text = "← 账号"
+        backBtn = Button(this).apply {
             textSize = 13f
             isAllCaps = false
             setOnClickListener {
@@ -1051,7 +1202,6 @@ class AccountWebActivity : AppCompatActivity() {
         }
 
         headerTitleView = TextView(this).apply {
-            text = "正在核验会话…"
             setTextColor(Color.parseColor("#191919"))
             textSize = 15f
             maxLines = 1
@@ -1064,8 +1214,7 @@ class AccountWebActivity : AppCompatActivity() {
             )
         }
 
-        val refreshBtn = Button(this).apply {
-            text = "刷新"
+        refreshBtn = Button(this).apply {
             textSize = 13f
             isAllCaps = false
             setOnClickListener {
@@ -1147,8 +1296,7 @@ class AccountWebActivity : AppCompatActivity() {
             )
         }
 
-        val closePopupBtn = Button(this).apply {
-            text = "关闭认证"
+        closePopupBtn = Button(this).apply {
             textSize = 12f
             isAllCaps = false
             setOnClickListener {
@@ -1204,7 +1352,6 @@ class AccountWebActivity : AppCompatActivity() {
         }
 
         downloadOpenBtn = Button(this).apply {
-            text = "打开"
             textSize = 12f
             isAllCaps = false
             visibility = View.GONE
@@ -1215,7 +1362,6 @@ class AccountWebActivity : AppCompatActivity() {
         }
 
         downloadDirBtn = Button(this).apply {
-            text = "下载目录"
             textSize = 12f
             isAllCaps = false
             visibility = View.GONE
@@ -1240,9 +1386,19 @@ class AccountWebActivity : AppCompatActivity() {
         downloadBannerRoot.addView(downloadDirBtn)
         downloadBannerRoot.addView(closeBannerBtn)
 
+        fullscreenContainer = FrameLayout(this).apply {
+            visibility = View.GONE
+            setBackgroundColor(Color.BLACK)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        }
+
         root.addView(column)
         root.addView(popupOverlayRoot)
         root.addView(downloadBannerRoot)
+        root.addView(fullscreenContainer)
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
             val sysBars = insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
@@ -1281,14 +1437,22 @@ class AccountWebActivity : AppCompatActivity() {
         currentSpec = spec
         activeSessionGeneration.incrementAndGet()
         mainInputEnabled = false
-        headerTitleView.text = "正在核验会话…"
+        backBtn.text = AccountSessionLanguage.text("← 账号", "← Accounts")
+        refreshBtn.text = AccountSessionLanguage.text("刷新", "Refresh")
+        closePopupBtn.text = AccountSessionLanguage.text("关闭认证", "Close")
+        downloadOpenBtn.text = AccountSessionLanguage.text("打开", "Open")
+        downloadDirBtn.text = AccountSessionLanguage.text("下载目录", "Downloads")
+        headerTitleView.text = AccountSessionLanguage.text("正在核验会话…", "Verifying session…")
         loadingView.visibility = View.VISIBLE
 
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
             AccountSessionCoordinator.emitSessionFailed(
                 spec.switchSeq,
                 spec.viewInstanceId,
-                "设备系统 WebView 不支持 MULTI_PROFILE",
+                AccountSessionLanguage.text(
+                    "设备系统 WebView 不支持 MULTI_PROFILE",
+                    "System WebView does not support MULTI_PROFILE",
+                ),
             )
             closingFromManager = true
             finish()
@@ -1296,202 +1460,310 @@ class AccountWebActivity : AppCompatActivity() {
         }
 
         val cached = RecentAccountPages.take(this, spec)
-        val wv = cached ?: WebView(MutableContextWrapper(applicationContext))
+        var wv: WebView? = cached
         try {
-            if (cached == null) WebViewCompat.setProfile(wv, spec.uuid)
-            val actualProfile = WebViewCompat.getProfile(wv).name
+            val created = wv ?: WebView(MutableContextWrapper(applicationContext))
+            wv = created
+            if (cached == null) WebViewCompat.setProfile(created, spec.uuid)
+            val actualProfile = WebViewCompat.getProfile(created).name
             if (actualProfile != spec.uuid) {
-                wv.destroy()
+                created.destroy()
                 AccountSessionCoordinator.emitSessionFailed(
                     spec.switchSeq,
                     spec.viewInstanceId,
-                    "Android WebView Profile 核对不匹配，已阻止加载",
+                    AccountSessionLanguage.text(
+                        "Android WebView Profile 核对不匹配，已阻止加载",
+                        "Android WebView profile verification failed",
+                    ),
                 )
                 closingFromManager = true
                 finish()
                 return
             }
+
+            (created.context as MutableContextWrapper).baseContext = this
+            created.visibility = View.INVISIBLE
+            created.isFocusable = false
+            created.isFocusableInTouchMode = false
+            created.setOnTouchListener { _, _ -> !mainInputEnabled }
+
+            configureAccountWebView(
+                wv = created,
+                spec = spec,
+                supportMultipleWindows = true,
+                applyInitialSettings = cached == null,
+                isPopup = false,
+            )
+
+            var mainLoadFailed = false
+            created.webViewClient = object : WebViewClient() {
+                override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                    if (view !== mainWebView || currentSpec !== spec) return
+                    mainLoadFailed = false
+                    committedAuthority = null
+                    spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
+                        view.evaluateJavascript(tzScript, null)
+                    }
+                }
+
+                override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                    if (view === mainWebView && currentSpec === spec && request.isForMainFrame) {
+                        mainLoadFailed = true
+                        committedAuthority = null
+                    }
+                }
+
+                override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse) {
+                    if (view === mainWebView && currentSpec === spec && request.isForMainFrame) {
+                        mainLoadFailed = true
+                        committedAuthority = null
+                    }
+                }
+
+                override fun shouldOverrideUrlLoading(
+                    view: WebView,
+                    request: WebResourceRequest,
+                ): Boolean {
+                    val scheme = request.url?.scheme?.lowercase() ?: ""
+                    if (scheme !in setOf("http", "https", "about", "blob", "data")) {
+                        return true
+                    }
+                    if (!request.isForMainFrame) {
+                        return false
+                    }
+                    if (!ownsMainView(view, spec)) return true
+                    val isRedirect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) request.isRedirect else false
+                    return decideMainFrameOverride(view, spec, request.url, isRedirect, isPopup = false)
+                }
+
+                override fun onPageCommitVisible(view: WebView, url: String) {
+                    if (!ownsMainView(view, spec)) return
+                    val boundName = try {
+                        WebViewCompat.getProfile(view).name
+                    } catch (ignored: Throwable) {
+                        ""
+                    }
+                    val uri = Uri.parse(url)
+                    if (boundName != spec.uuid ||
+                        !AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
+                    ) {
+                        AccountSessionCoordinator.emitSessionFailed(
+                            spec.switchSeq,
+                            spec.viewInstanceId,
+                            AccountSessionLanguage.text(
+                                "顶层页面来源或资料归属核验未通过，已回退管理页",
+                                "Top-level page origin or profile ownership check failed",
+                            ),
+                        )
+                        closeAndFinishFromManager()
+                        return
+                    }
+
+                    committedAuthority = if (mainLoadFailed) null else uri.encodedAuthority
+                    AccountSessionCoordinator.emitPageCommitVisible(spec, url)
+                }
+
+                override fun onPageFinished(view: WebView, url: String?) {
+                    if (!ownsMainView(view, spec)) return
+                    val runnable = identityProbeRunnable
+                    if (runnable != null && mainInputEnabled &&
+                        lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+                        !probeAwaitingConfirm
+                    ) {
+                        uiHandler.removeCallbacks(runnable)
+                        uiHandler.post(runnable)
+                    }
+                }
+
+                override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                    if (view === mainWebView && currentSpec === spec) {
+                        AccountSessionCoordinator.emitSessionFailed(
+                            spec.switchSeq,
+                            spec.viewInstanceId,
+                            AccountSessionLanguage.text(
+                                "账号页面已被系统回收，请重新打开",
+                                "Account page was reclaimed by the system. Please reopen.",
+                            ),
+                        )
+                        closeAndFinishFromManager()
+                    }
+                    return true
+                }
+            }
+
+            created.webChromeClient = object : WebChromeClient() {
+                override fun onCreateWindow(
+                    view: WebView,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: Message?,
+                ): Boolean {
+                    if (!isUserGesture || resultMsg == null || popupWebView != null) {
+                        return false
+                    }
+                    if (!ownsMainView(view, spec)) return false
+                    return createBoundAuthPopup(spec, resultMsg)
+                }
+
+                override fun onPermissionRequest(request: PermissionRequest) {
+                    uiHandler.post { handleWebPermissionRequest(request) }
+                }
+
+                override fun onPermissionRequestCanceled(request: PermissionRequest) {
+                    if (pendingWebPermissionRequest === request) {
+                        pendingWebPermissionRequest = null
+                        pendingWebPermissionAllowedResources = null
+                    }
+                }
+
+                override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                    if (view == null) {
+                        callback?.onCustomViewHidden()
+                        return
+                    }
+                    hideFullscreenCustomView()
+                    customView = view
+                    customViewCallback = callback
+                    fullscreenContainer.removeAllViews()
+                    fullscreenContainer.addView(
+                        view,
+                        FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                        ),
+                    )
+                    fullscreenContainer.visibility = View.VISIBLE
+                }
+
+                override fun onHideCustomView() {
+                    hideFullscreenCustomView()
+                }
+
+                override fun onShowFileChooser(
+                    webView: WebView,
+                    filePathCallback: ValueCallback<Array<Uri>>,
+                    fileChooserParams: FileChooserParams?,
+                ): Boolean {
+                    if (!ownsMainView(webView, spec)) {
+                        filePathCallback.onReceiveValue(null)
+                        return true
+                    }
+                    cancelPendingFileChooser()
+                    pendingFilePathCallback = filePathCallback
+                    val allowMultiple = fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
+                    val primaryIntent = runCatching {
+                        fileChooserParams?.createIntent()?.apply {
+                            if (allowMultiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                        }
+                    }.getOrNull()
+                    if (primaryIntent != null && runCatching { fileChooserLauncher.launch(primaryIntent) }.isSuccess) {
+                        return true
+                    }
+                    val fallbackIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "*/*"
+                        if (allowMultiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    }
+                    if (runCatching { fileChooserLauncher.launch(fallbackIntent) }.isSuccess) {
+                        return true
+                    }
+                    cancelPendingFileChooser()
+                    return false
+                }
+            }
+
+            mainWebView = created
+            mainWebContainer.addView(
+                created,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                ),
+            )
+            val restoredUrl = cached?.url
+            applyAndroidProxyIfNeeded(spec.proxyUrl) {
+                if (isDestroyed || isFinishing || currentSpec !== spec) return@applyAndroidProxyIfNeeded
+                if (restoredUrl == null) {
+                    created.loadUrl(spec.entryUrl)
+                } else {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        created.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                    }
+                    created.onResume()
+                    committedAuthority = Uri.parse(restoredUrl).encodedAuthority
+                    AccountSessionCoordinator.emitPageCommitVisible(spec, restoredUrl)
+                }
+            }
         } catch (t: Throwable) {
-            wv.destroy()
+            mainWebView = null
+            mainWebContainer.removeAllViews()
+            runCatching { wv?.destroy() }
+            val detail = t.message ?: t.javaClass.simpleName
             AccountSessionCoordinator.emitSessionFailed(
                 spec.switchSeq,
                 spec.viewInstanceId,
-                "绑定 Android WebView Profile 失败: ${t.message ?: "unknown"}",
+                AccountSessionLanguage.text(
+                    "打开 Android WebView 会话失败: $detail",
+                    "Failed to open Android WebView session: $detail",
+                ),
             )
             closingFromManager = true
             finish()
             return
         }
+    }
 
-        (wv.context as MutableContextWrapper).baseContext = this
-        wv.visibility = View.INVISIBLE
-        wv.isFocusable = false
-        wv.isFocusableInTouchMode = false
-        wv.setOnTouchListener { _, _ -> !mainInputEnabled }
-
-        configureAccountWebView(
-            wv = wv,
-            spec = spec,
-            supportMultipleWindows = true,
-            applyInitialSettings = cached == null,
-            isPopup = false,
-        )
-
-        var mainLoadFailed = false
-        wv.webViewClient = object : WebViewClient() {
-            override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
-                if (view !== mainWebView || currentSpec !== spec) return
-                mainLoadFailed = false
-                committedAuthority = null
-                spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
-                    view.evaluateJavascript(tzScript, null)
-                }
-            }
-
-            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
-                if (view === mainWebView && currentSpec === spec && request.isForMainFrame) {
-                    mainLoadFailed = true
-                    committedAuthority = null
-                }
-            }
-
-            override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse) {
-                if (view === mainWebView && currentSpec === spec && request.isForMainFrame) {
-                    mainLoadFailed = true
-                    committedAuthority = null
-                }
-            }
-
-            override fun shouldOverrideUrlLoading(
-                view: WebView,
-                request: WebResourceRequest,
-            ): Boolean {
-                val scheme = request.url?.scheme?.lowercase() ?: ""
-                if (scheme !in setOf("http", "https", "about", "blob", "data")) {
-                    return true
-                }
-                if (!request.isForMainFrame) {
-                    return false
-                }
-                if (!ownsMainView(view, spec)) return true
-                val isRedirect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) request.isRedirect else false
-                return decideMainFrameOverride(view, spec, request.url, isRedirect, isPopup = false)
-            }
-
-            override fun onPageCommitVisible(view: WebView, url: String) {
-                if (!ownsMainView(view, spec)) return
-                val boundName = try {
-                    WebViewCompat.getProfile(view).name
-                } catch (ignored: Throwable) {
-                    ""
-                }
-                val uri = Uri.parse(url)
-                if (boundName != spec.uuid ||
-                    !AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
-                ) {
-                    AccountSessionCoordinator.emitSessionFailed(
-                        spec.switchSeq,
-                        spec.viewInstanceId,
-                        "顶层页面来源或资料归属核验未通过，已回退管理页",
-                    )
-                    closeAndFinishFromManager()
-                    return
-                }
-
-                committedAuthority = if (mainLoadFailed) null else uri.encodedAuthority
-                AccountSessionCoordinator.emitPageCommitVisible(spec, url)
-            }
-
-            override fun onPageFinished(view: WebView, url: String?) {
-                if (!ownsMainView(view, spec)) return
-                val runnable = identityProbeRunnable
-                if (runnable != null && mainInputEnabled &&
-                    lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
-                    !probeAwaitingConfirm
-                ) {
-                    uiHandler.removeCallbacks(runnable)
-                    uiHandler.post(runnable)
-                }
-            }
-
-            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-                if (view === mainWebView && currentSpec === spec) {
-                    AccountSessionCoordinator.emitSessionFailed(spec.switchSeq, spec.viewInstanceId, "账号页面已被系统回收，请重新打开")
-                    closeAndFinishFromManager()
-                }
-                return true
-            }
+    private fun isSupportedAndroidProxyRule(rule: String): Boolean {
+        if (rule.isEmpty() || rule.any { it.isWhitespace() } || rule.contains('@')) {
+            return false
         }
+        val lower = rule.lowercase()
+        return lower.startsWith("http://") ||
+            lower.startsWith("https://") ||
+            lower.startsWith("socks://") ||
+            lower.startsWith("socks4://") ||
+            lower.startsWith("socks5://")
+    }
 
-        wv.webChromeClient = object : WebChromeClient() {
-            override fun onCreateWindow(
-                view: WebView,
-                isDialog: Boolean,
-                isUserGesture: Boolean,
-                resultMsg: Message?,
-            ): Boolean {
-                if (!isUserGesture || resultMsg == null || popupWebView != null) {
-                    return false
-                }
-                if (!ownsMainView(view, spec)) return false
-                return createBoundAuthPopup(spec, resultMsg)
-            }
-
-            override fun onPermissionRequest(request: PermissionRequest) {
-                handleWebPermissionRequest(request)
-            }
-
-            override fun onShowFileChooser(
-                webView: WebView,
-                filePathCallback: ValueCallback<Array<Uri>>,
-                fileChooserParams: FileChooserParams?,
-            ): Boolean {
-                if (!ownsMainView(webView, spec)) {
-                    filePathCallback.onReceiveValue(null)
-                    return true
-                }
-                cancelPendingFileChooser()
-                pendingFilePathCallback = filePathCallback
-                val allowMultiple = fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
-                val primaryIntent = runCatching {
-                    fileChooserParams?.createIntent()?.apply {
-                        if (allowMultiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-                    }
-                }.getOrNull()
-                if (primaryIntent != null && runCatching { fileChooserLauncher.launch(primaryIntent) }.isSuccess) {
-                    return true
-                }
-                val fallbackIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE)
-                    type = "*/*"
-                    if (allowMultiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-                }
-                if (runCatching { fileChooserLauncher.launch(fallbackIntent) }.isSuccess) {
-                    return true
-                }
-                cancelPendingFileChooser()
-                return false
-            }
+    private fun applyAndroidProxyIfNeeded(proxyUrl: String?, onReady: () -> Unit) {
+        val cleaned = proxyUrl?.trim()?.trimEnd('/').orEmpty()
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+            onReady()
+            return
         }
-
-        mainWebView = wv
-        mainWebContainer.addView(
-            wv,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-            ),
-        )
-        val restoredUrl = cached?.url
-        if (restoredUrl == null) {
-            wv.loadUrl(spec.entryUrl)
-        } else {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+        val executor = java.util.concurrent.Executor { r -> uiHandler.post(r) }
+        try {
+            if (isSupportedAndroidProxyRule(cleaned)) {
+                val cfg = ProxyConfig.Builder()
+                    .addProxyRule(cleaned)
+                    .addBypassRule("localhost")
+                    .addBypassRule("127.0.0.1")
+                    .addBypassRule("[::1]")
+                    .addBypassRule("tauri.localhost")
+                    .addBypassRule("*.localhost")
+                    .build()
+                proxyOverrideApplied = true
+                ProxyController.getInstance().setProxyOverride(cfg, executor) { onReady() }
+            } else if (proxyOverrideApplied) {
+                proxyOverrideApplied = false
+                ProxyController.getInstance().clearProxyOverride(executor) { onReady() }
+            } else {
+                onReady()
             }
-            wv.onResume()
-            committedAuthority = Uri.parse(restoredUrl).encodedAuthority
-            AccountSessionCoordinator.emitPageCommitVisible(spec, restoredUrl)
+        } catch (_: Throwable) {
+            proxyOverrideApplied = false
+            onReady()
+        }
+    }
+
+    private fun clearAndroidProxyOverride() {
+        if (!proxyOverrideApplied || !WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+            return
+        }
+        proxyOverrideApplied = false
+        try {
+            ProxyController.getInstance().clearProxyOverride({ it.run() }, {})
+        } catch (_: Throwable) {
         }
     }
 
@@ -1578,7 +1850,7 @@ class AccountWebActivity : AppCompatActivity() {
                     return
                 }
                 val host = uri.host ?: ""
-                popupDomainLabel.text = "认证域名 · $host"
+                popupDomainLabel.text = AccountSessionLanguage.text("认证域名 · $host", "Sign-in domain · $host")
                 popupOverlayRoot.visibility = View.VISIBLE
                 view.visibility = View.VISIBLE
                 view.isFocusable = true
@@ -1598,7 +1870,14 @@ class AccountWebActivity : AppCompatActivity() {
             }
 
             override fun onPermissionRequest(request: PermissionRequest) {
-                handleWebPermissionRequest(request)
+                uiHandler.post { handleWebPermissionRequest(request) }
+            }
+
+            override fun onPermissionRequestCanceled(request: PermissionRequest) {
+                if (pendingWebPermissionRequest === request) {
+                    pendingWebPermissionRequest = null
+                    pendingWebPermissionAllowedResources = null
+                }
             }
         }
 
@@ -1629,7 +1908,7 @@ class AccountWebActivity : AppCompatActivity() {
             return
         }
         val wv = mainWebView ?: return
-        headerTitleView.text = title
+        headerTitleView.text = AccountSessionLanguage.localizeTitle(title)
         loadingView.visibility = View.GONE
         wv.visibility = View.VISIBLE
         wv.isFocusable = true
@@ -1659,7 +1938,7 @@ class AccountWebActivity : AppCompatActivity() {
         val isCustom = spec.providerId != "muse" && spec.providerId != "hark"
         if (!isCustom) return IDENTITY_PROBE_SCRIPT
         val customHost = runCatching { Uri.parse(spec.entryUrl).host?.lowercase().orEmpty() }.getOrDefault("")
-        return "window.__maamIsCustom = true; window.__maamCustomHost = ${JSONObject.quote(customHost)};\n$IDENTITY_PROBE_SCRIPT"
+        return "window.__yiweiIsCustom = true; window.__yiweiCustomHost = ${JSONObject.quote(customHost)};\n$IDENTITY_PROBE_SCRIPT"
     }
 
     private fun startIdentityProbeLoop(spec: AndroidAccountSessionSpec) {
@@ -1753,6 +2032,7 @@ class AccountWebActivity : AppCompatActivity() {
 
     fun closeAndFinishFromManager(keepPage: Boolean = false) {
         closingFromManager = true
+        clearAndroidProxyOverride()
         releaseSessionViews(keepPage)
         if (!isFinishing) {
             finish()
@@ -1762,6 +2042,7 @@ class AccountWebActivity : AppCompatActivity() {
     private fun returnToAccountList() {
         val spec = currentSpec
         closingFromManager = true
+        clearAndroidProxyOverride()
         releaseSessionViews(keepPage = true)
         if (spec != null) {
             AccountSessionCoordinator.emitActivityClosed(spec.switchSeq, spec.viewInstanceId)
@@ -1772,6 +2053,24 @@ class AccountWebActivity : AppCompatActivity() {
     private fun cancelPendingFileChooser() {
         pendingFilePathCallback?.onReceiveValue(null)
         pendingFilePathCallback = null
+    }
+
+    private fun cancelPendingWebPermissionRequest() {
+        pendingWebPermissionRequest?.let { req ->
+            runCatching { req.deny() }
+        }
+        pendingWebPermissionRequest = null
+        pendingWebPermissionAllowedResources = null
+    }
+
+    private fun hideFullscreenCustomView() {
+        val view = customView ?: return
+        val cb = customViewCallback
+        customView = null
+        customViewCallback = null
+        fullscreenContainer.removeView(view)
+        fullscreenContainer.visibility = View.GONE
+        runCatching { cb?.onCustomViewHidden() }
     }
 
     private fun destroyPopupWebView() {
@@ -1798,6 +2097,8 @@ class AccountWebActivity : AppCompatActivity() {
         committedAuthority = null
         stopIdentityProbeLoop()
         cancelPendingFileChooser()
+        cancelPendingWebPermissionRequest()
+        hideFullscreenCustomView()
         capturedIdentityHint = null
         mainInputEnabled = false
         destroyPopupWebView()
@@ -1839,6 +2140,8 @@ class AccountWebActivity : AppCompatActivity() {
                 allowFileAccess = false
                 allowContentAccess = false
                 mediaPlaybackRequiresUserGesture = false
+                useWideViewPort = true
+                loadWithOverviewMode = true
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 val cleanUa = sanitizeAndroidUserAgent(userAgentString)
                 if (cleanUa != userAgentString) {
@@ -1855,6 +2158,10 @@ class AccountWebActivity : AppCompatActivity() {
                             "https://*.muse.ai",
                             "https://app.hark.com",
                             "https://*.hark.com",
+                            "https://cue.im",
+                            "https://*.cue.im",
+                            "https://manus.im",
+                            "https://*.manus.im",
                         ),
                     )
                 }
@@ -1878,14 +2185,47 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     private fun handleWebPermissionRequest(request: PermissionRequest) {
-        val protectedOnly = request.resources
-            ?.filter { it == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID }
-            ?.toTypedArray()
-        if (!protectedOnly.isNullOrEmpty()) {
-            request.grant(protectedOnly)
-        } else {
-            request.deny()
+        val spec = currentSpec
+        if (spec == null || isFinishing || isDestroyed) {
+            runCatching { request.deny() }
+            return
         }
+        val originTrusted = AccountSessionCoordinator.hostMatchesAllowed(request.origin, spec.allowedHosts)
+        val requested = request.resources ?: emptyArray()
+        val targetResources = ArrayList<String>()
+        for (res in requested) {
+            when (res) {
+                PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID -> targetResources.add(res)
+                PermissionRequest.RESOURCE_AUDIO_CAPTURE,
+                PermissionRequest.RESOURCE_VIDEO_CAPTURE -> {
+                    if (originTrusted) targetResources.add(res)
+                }
+            }
+        }
+        if (targetResources.isEmpty()) {
+            runCatching { request.deny() }
+            return
+        }
+        val missingPerms = ArrayList<String>()
+        if (PermissionRequest.RESOURCE_AUDIO_CAPTURE in targetResources &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+        ) {
+            missingPerms.add(Manifest.permission.RECORD_AUDIO)
+        }
+        if (PermissionRequest.RESOURCE_VIDEO_CAPTURE in targetResources &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
+        ) {
+            missingPerms.add(Manifest.permission.CAMERA)
+        }
+        if (missingPerms.isEmpty()) {
+            runCatching { request.grant(targetResources.toTypedArray()) }
+                .onFailure { runCatching { request.deny() } }
+            return
+        }
+        cancelPendingWebPermissionRequest()
+        pendingWebPermissionRequest = request
+        pendingWebPermissionAllowedResources = targetResources.toTypedArray()
+        mediaPermissionLauncher.launch(missingPerms.toTypedArray())
     }
 
     private fun decideMainFrameOverride(
@@ -1913,7 +2253,11 @@ class AccountWebActivity : AppCompatActivity() {
             AccountSessionCoordinator.emitExternalAuthUnavailable(
                 spec.switchSeq,
                 spec.viewInstanceId,
-                "Google OAuth 按政策需使用系统浏览器，请使用邮箱/手机号登录，或在账号设置中通过「导入 Cookie」载入登录态",
+                AccountSessionLanguage.text(
+                    "Google OAuth 按政策需使用系统浏览器，请使用邮箱/手机号登录，或在账号设置中通过「导入 Cookie」载入登录态",
+                    "Google OAuth requires the system browser. Sign in with email/phone or import cookies in Account Settings.",
+                ),
+                raw,
             )
             return true
         }
@@ -1985,9 +2329,28 @@ class AccountWebActivity : AppCompatActivity() {
                 )
             }
             else -> {
-                showDownloadStatus("暂不支持此下载链接协议", canOpen = false, showDir = false, isError = true, autoHide = true)
+                showDownloadStatus(
+                    AccountSessionLanguage.text("暂不支持此下载链接协议", "Unsupported download link protocol"),
+                    canOpen = false, showDir = false, isError = true, autoHide = true,
+                )
             }
         }
+    }
+
+    private fun resolveJavaNetProxy(proxyUrl: String?): Proxy? {
+        val cleaned = proxyUrl?.trim().orEmpty()
+        if (cleaned.isEmpty()) return null
+        return runCatching {
+            val u = Uri.parse(cleaned)
+            val scheme = u.scheme?.lowercase().orEmpty()
+            val host = u.host?.takeIf { it.isNotBlank() } ?: return@runCatching null
+            val port = if (u.port > 0) u.port else return@runCatching null
+            when (scheme) {
+                "http", "https" -> Proxy(Proxy.Type.HTTP, InetSocketAddress(host, port))
+                "socks", "socks4", "socks5" -> Proxy(Proxy.Type.SOCKS, InetSocketAddress(host, port))
+                else -> null
+            }
+        }.getOrNull()
     }
 
     private fun startHttpDownload(
@@ -2000,7 +2363,11 @@ class AccountWebActivity : AppCompatActivity() {
         refererUrl: String?,
         profileCookieManager: android.webkit.CookieManager?,
     ) {
-        showDownloadStatus("正在下载：$initialName…", canOpen = false, showDir = false, isError = false, autoHide = false)
+        val downloadProxy = resolveJavaNetProxy(spec.proxyUrl)
+        showDownloadStatus(
+            AccountSessionLanguage.text("正在下载：$initialName…", "Downloading $initialName…"),
+            canOpen = false, showDir = false, isError = false, autoHide = false,
+        )
         downloadExecutor.execute {
             var conn: HttpURLConnection? = null
             try {
@@ -2010,9 +2377,14 @@ class AccountWebActivity : AppCompatActivity() {
                 for (hop in 0 until 10) {
                     val scheme = currentUrl.protocol.lowercase()
                     if (scheme != "https" && scheme != "http") {
-                        throw IllegalArgumentException("不支持的下载地址协议")
+                        throw IllegalArgumentException(AccountSessionLanguage.text("不支持的下载地址协议", "Unsupported download URL protocol"))
                     }
-                    val c = (currentUrl.openConnection() as HttpURLConnection).apply {
+                    val rawConn = if (downloadProxy != null) {
+                        currentUrl.openConnection(downloadProxy)
+                    } else {
+                        currentUrl.openConnection()
+                    }
+                    val c = (rawConn as HttpURLConnection).apply {
                         connectTimeout = 20_000
                         readTimeout = 60_000
                         instanceFollowRedirects = false
@@ -2037,17 +2409,17 @@ class AccountWebActivity : AppCompatActivity() {
                     ) {
                         val loc = c.getHeaderField("Location")
                         c.disconnect()
-                        if (loc.isNullOrBlank()) throw IllegalStateException("下载重定向缺少目标地址")
+                        if (loc.isNullOrBlank()) throw IllegalStateException(AccountSessionLanguage.text("下载重定向缺少目标地址", "Download redirect missing target URL"))
                         currentUrl = URL(currentUrl, loc)
                         continue
                     }
                     activeConn = c
                     break
                 }
-                conn = activeConn ?: throw IllegalStateException("下载重定向次数过多")
+                conn = activeConn ?: throw IllegalStateException(AccountSessionLanguage.text("下载重定向次数过多", "Too many download redirects"))
                 val status = conn.responseCode
                 if (status !in 200..299) {
-                    throw IllegalStateException("服务器返回错误状态（HTTP $status）")
+                    throw IllegalStateException(AccountSessionLanguage.text("服务器返回错误状态（HTTP $status）", "Server error (HTTP $status)"))
                 }
                 val contentDisp = conn.getHeaderField("Content-Disposition")
                 val serverMime = conn.contentType ?: declaredMime
@@ -2063,7 +2435,7 @@ class AccountWebActivity : AppCompatActivity() {
                 }
                 onDownloadCompleted(sessionGen, saved)
             } catch (t: Throwable) {
-                onDownloadFailed(sessionGen, t.message ?: "网络下载失败")
+                onDownloadFailed(sessionGen, t.message ?: AccountSessionLanguage.text("网络下载失败", "Network download failed"))
             } finally {
                 conn?.disconnect()
             }
@@ -2078,7 +2450,10 @@ class AccountWebActivity : AppCompatActivity() {
     ) {
         val commaIdx = dataUrl.indexOf(',')
         if (commaIdx <= 5) {
-            showDownloadStatus("无效的数据下载链接", canOpen = false, showDir = false, isError = true, autoHide = true)
+            showDownloadStatus(
+                AccountSessionLanguage.text("无效的数据下载链接", "Invalid data download link"),
+                canOpen = false, showDir = false, isError = true, autoHide = true,
+            )
             return
         }
         val meta = dataUrl.substring(5, commaIdx)
@@ -2086,7 +2461,10 @@ class AccountWebActivity : AppCompatActivity() {
         val isBase64 = meta.split(';').any { it.trim().equals("base64", ignoreCase = true) }
         val dataMime = meta.substringBefore(';').trim().ifEmpty { declaredMime ?: "application/octet-stream" }
         val fileName = sanitizeDownloadFilename(parseContentDispositionFilename(contentDisposition), dataMime)
-        showDownloadStatus("正在保存：$fileName…", canOpen = false, showDir = false, isError = false, autoHide = false)
+        showDownloadStatus(
+            AccountSessionLanguage.text("正在保存：$fileName…", "Saving $fileName…"),
+            canOpen = false, showDir = false, isError = false, autoHide = false,
+        )
         downloadExecutor.execute {
             try {
                 val bytes = if (isBase64) {
@@ -2100,7 +2478,7 @@ class AccountWebActivity : AppCompatActivity() {
                 }
                 onDownloadCompleted(sessionGen, saved)
             } catch (t: Throwable) {
-                onDownloadFailed(sessionGen, t.message ?: "保存数据失败")
+                onDownloadFailed(sessionGen, t.message ?: AccountSessionLanguage.text("保存数据失败", "Failed to save data"))
             }
         }
     }
@@ -2121,7 +2499,10 @@ class AccountWebActivity : AppCompatActivity() {
                 fallbackMime = mimeType?.trim().orEmpty(),
             )
         }
-        showDownloadStatus("正在下载：$defaultName…", canOpen = false, showDir = false, isError = false, autoHide = false)
+        showDownloadStatus(
+            AccountSessionLanguage.text("正在下载：$defaultName…", "Downloading $defaultName…"),
+            canOpen = false, showDir = false, isError = false, autoHide = false,
+        )
         val quotedToken = JSONObject.quote(token)
         val quotedUrl = JSONObject.quote(blobUrl)
         val js = """
@@ -2132,7 +2513,7 @@ class AccountWebActivity : AppCompatActivity() {
               if (!bridge) return;
               (async () => {
                 try {
-                  const last = window.__maamLastDownload;
+                  const last = window.__yiweiLastDownload;
                   const hintName = (last && Date.now() - last.ts < 15000 && (!last.url || last.url === blobUrl))
                     ? (last.name || '')
                     : '';
@@ -2158,7 +2539,7 @@ class AccountWebActivity : AppCompatActivity() {
                   bridge.finishBlobDownload(token, ${if (isPopup) "true" else "false"});
                 } catch (e) {
                   try {
-                    bridge.failBlobDownload(token, (e && e.message) ? String(e.message) : '读取 Blob 文件失败', ${if (isPopup) "true" else "false"});
+                    bridge.failBlobDownload(token, (e && e.message) ? String(e.message) : ${JSONObject.quote(AccountSessionLanguage.text("读取 Blob 文件失败", "Failed to read blob file"))}, ${if (isPopup) "true" else "false"});
                   } catch (_) {}
                 }
               })();
@@ -2203,12 +2584,15 @@ class AccountWebActivity : AppCompatActivity() {
                 }
                 uiHandler.post {
                     if (activeSessionGeneration.get() == meta.generation) {
-                        showDownloadStatus("正在下载：$resolvedName…", canOpen = false, showDir = false, isError = false, autoHide = false)
+                        showDownloadStatus(
+                            AccountSessionLanguage.text("正在下载：$resolvedName…", "Downloading $resolvedName…"),
+                            canOpen = false, showDir = false, isError = false, autoHide = false,
+                        )
                     }
                 }
             } catch (t: Throwable) {
                 tempFile.delete()
-                onDownloadFailed(meta.generation, t.message ?: "无法创建临时下载文件")
+                onDownloadFailed(meta.generation, t.message ?: AccountSessionLanguage.text("无法创建临时下载文件", "Failed to create temporary download file"))
             }
         }
 
@@ -2233,7 +2617,7 @@ class AccountWebActivity : AppCompatActivity() {
                         activeBlobSessions.remove(token)
                         runCatching { active.stream.close() }
                         active.tempFile.delete()
-                        onDownloadFailed(active.generation, "文件超过 256MB 大小限制")
+                        onDownloadFailed(active.generation, AccountSessionLanguage.text("文件超过 256MB 大小限制", "File exceeds 256MB limit"))
                         return
                     }
                     active.stream.write(bytes)
@@ -2241,7 +2625,7 @@ class AccountWebActivity : AppCompatActivity() {
                 }
             } catch (t: Throwable) {
                 abortBlobSession(token)
-                onDownloadFailed(session.generation, t.message ?: "写入下载分片失败")
+                onDownloadFailed(session.generation, t.message ?: AccountSessionLanguage.text("写入下载分片失败", "Failed to write download chunk"))
             }
         }
 
@@ -2277,7 +2661,7 @@ class AccountWebActivity : AppCompatActivity() {
                     }
                     onDownloadCompleted(session.generation, saved)
                 } catch (t: Throwable) {
-                    onDownloadFailed(session.generation, t.message ?: "导出文件失败")
+                    onDownloadFailed(session.generation, t.message ?: AccountSessionLanguage.text("导出文件失败", "Failed to export file"))
                 } finally {
                     session.tempFile.delete()
                 }
@@ -2297,7 +2681,7 @@ class AccountWebActivity : AppCompatActivity() {
                 }
             }
             if (gen != null) {
-                onDownloadFailed(gen, reason.ifBlank { "下载失败" })
+                onDownloadFailed(gen, reason.ifBlank { AccountSessionLanguage.text("下载失败", "Download failed") })
             }
         }
     }
@@ -2324,7 +2708,7 @@ class AccountWebActivity : AppCompatActivity() {
         val buf = ByteArray(16 * 1024)
         while (true) {
             if (Thread.currentThread().isInterrupted || sessionGen != activeSessionGeneration.get()) {
-                throw InterruptedException("会话已切换")
+                throw InterruptedException(AccountSessionLanguage.text("会话已切换", "Session switched"))
             }
             val n = input.read(buf)
             if (n <= 0) break
@@ -2348,11 +2732,11 @@ class AccountWebActivity : AppCompatActivity() {
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
             val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: throw IllegalStateException("无法创建系统下载目录文件")
+                ?: throw IllegalStateException(AccountSessionLanguage.text("无法创建系统下载目录文件", "Unable to create file in Downloads"))
             try {
                 resolver.openOutputStream(itemUri, "w")?.use { out ->
                     writer(out)
-                } ?: throw IllegalStateException("无法写入系统下载文件")
+                } ?: throw IllegalStateException(AccountSessionLanguage.text("无法写入系统下载文件", "Unable to write file to Downloads"))
                 val doneValues = ContentValues().apply {
                     put(MediaStore.Downloads.IS_PENDING, 0)
                 }
@@ -2439,9 +2823,13 @@ class AccountWebActivity : AppCompatActivity() {
             lastDownloadedUri = saved.openUri
             lastDownloadedMime = saved.mimeType
             lastDownloadedFallbackDir = saved.fallbackDir
-            val prefix = if (saved.publicDownloads) "已保存到「下载」" else "已保存（应用下载目录）"
+            val prefix = if (saved.publicDownloads) {
+                AccountSessionLanguage.text("已保存到「下载」：", "Saved to Downloads: ")
+            } else {
+                AccountSessionLanguage.text("已保存（应用下载目录）：", "Saved to app downloads: ")
+            }
             showDownloadStatus(
-                text = "$prefix：${saved.filename}",
+                text = "$prefix${saved.filename}",
                 canOpen = saved.openUri != null,
                 showDir = saved.publicDownloads,
                 isError = false,
@@ -2455,7 +2843,7 @@ class AccountWebActivity : AppCompatActivity() {
             if (isFinishing || isDestroyed || sessionGen != activeSessionGeneration.get()) return@post
             lastDownloadedUri = null
             showDownloadStatus(
-                text = "下载失败：$reason",
+                text = AccountSessionLanguage.text("下载失败：$reason", "Download failed: $reason"),
                 canOpen = false,
                 showDir = false,
                 isError = true,
@@ -2511,7 +2899,10 @@ class AccountWebActivity : AppCompatActivity() {
             }
             if (runCatching { startActivity(generic) }.isFailure) {
                 showDownloadStatus(
-                    text = "暂无可直接打开此格式的应用，请点「下载目录」查看",
+                    text = AccountSessionLanguage.text(
+                        "暂无可直接打开此格式的应用，请点「下载目录」查看",
+                        "No app can open this file type. Find it in Downloads.",
+                    ),
                     canOpen = false,
                     showDir = true,
                     isError = false,
@@ -2537,9 +2928,10 @@ class AccountWebActivity : AppCompatActivity() {
             startActivity(docIntent)
         }.isSuccess
         if (!openedDoc) {
-            val hint = lastDownloadedFallbackDir?.absolutePath ?: "系统「文件管理 -> 下载」"
+            val hint = lastDownloadedFallbackDir?.absolutePath
+                ?: AccountSessionLanguage.text("系统「文件管理 -> 下载」", "Files → Downloads")
             showDownloadStatus(
-                text = "请前往 $hint 查看已下载文件",
+                text = AccountSessionLanguage.text("请前往 $hint 查看已下载文件", "Find downloaded files in $hint"),
                 canOpen = lastDownloadedUri != null,
                 showDir = false,
                 isError = false,
