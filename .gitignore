@@ -19,3 +19,7 @@ src-tauri/plugins/account-session/ios/.build
 *.p12
 keystore.properties
 .wrangler/
+promo-video/
+
+src-tauri/binaries
+qq-support-bot/
