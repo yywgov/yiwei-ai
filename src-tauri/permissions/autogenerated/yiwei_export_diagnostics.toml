@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-yiwei-export-diagnostics"
+description = "Enables the yiwei_export_diagnostics command without any pre-configured scope."
+commands.allow = ["yiwei_export_diagnostics"]
+
+[[permission]]
+identifier = "deny-yiwei-export-diagnostics"
+description = "Denies the yiwei_export_diagnostics command without any pre-configured scope."
+commands.deny = ["yiwei_export_diagnostics"]

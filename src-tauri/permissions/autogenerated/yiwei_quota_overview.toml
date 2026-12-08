@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-yiwei-quota-overview"
+description = "Enables the yiwei_quota_overview command without any pre-configured scope."
+commands.allow = ["yiwei_quota_overview"]
+
+[[permission]]
+identifier = "deny-yiwei-quota-overview"
+description = "Denies the yiwei_quota_overview command without any pre-configured scope."
+commands.deny = ["yiwei_quota_overview"]
