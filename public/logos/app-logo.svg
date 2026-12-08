@@ -1,8 +1,12 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <rect width="1024" height="1024" fill="#1C5A8C"/>
-  <rect x="176" y="196" width="620" height="420" rx="72" fill="#0A1F33" opacity="0.35"/>
-  <rect x="228" y="448" width="620" height="420" rx="72" fill="#0A1F33" opacity="0.35"/>
-  <rect x="176" y="176" width="620" height="420" rx="72" fill="#D6ECF0"/>
-  <rect x="228" y="428" width="620" height="420" rx="72" fill="#1C5A8C" stroke="#C99A3C" stroke-width="12"/>
-  <rect x="406" y="620" width="264" height="36" rx="18" fill="#C99A3C"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>一维AI — 合流（图标专用深金）</title>
+  <!-- 合流（图标专用深金）：三条景泰蓝竖线（三个账号）立在一条鎏金横线（“一”）上。
+       多账号汇成一个入口、一维。横线是金色主角，竖线向中心渐高，收束成“一”。
+       扁平，无渐变；透明底，可直接作 Android 自适应图标前景。 -->
+  <g transform="translate(512 512) scale(1.15) translate(-512 -512)">
+    <rect x="262" y="371" width="110" height="360" rx="55" fill="#1C5A8C"/>
+    <rect x="457" y="251" width="110" height="480" rx="55" fill="#1C5A8C"/>
+    <rect x="652" y="371" width="110" height="360" rx="55" fill="#1C5A8C"/>
+    <rect x="212" y="689" width="600" height="84" rx="42" fill="#96741F"/>
+  </g>
 </svg>

@@ -2918,8 +2918,9 @@ function renderGroupAvatarGrid(
 }
 
 function renderAppLogoSvg(className: string): string {
-  // 一维AI 新图标（2026-11-28）：错叠卡片——后片月白、前片景泰蓝鎏金描边、中央鎏金“一”。
-  return `<svg class="${className}" viewBox="0 0 1024 1024" aria-label="一维AI" role="img"><rect width="1024" height="1024" fill="#1C5A8C"/><rect x="176" y="196" width="620" height="420" rx="72" fill="#0A1F33" opacity="0.35"/><rect x="228" y="448" width="620" height="420" rx="72" fill="#0A1F33" opacity="0.35"/><rect x="176" y="176" width="620" height="420" rx="72" fill="#D6ECF0"/><rect x="228" y="428" width="620" height="420" rx="72" fill="#1C5A8C" stroke="#C99A3C" stroke-width="12"/><rect x="406" y="620" width="264" height="36" rx="18" fill="#C99A3C"/></svg>`;
+  // 一维AI 图标 B 合流（2026-12-08 用户定稿）：三条景泰蓝竖线立在一条鎏金横线“一”上。
+  // 品牌贴片底板一律浅色月白（蓝在深蓝底上会消失），图标金用深金 #96741F（月白上 3.55:1）。
+  return `<svg class="${className}" viewBox="0 0 1024 1024" aria-label="一维AI" role="img"><rect width="1024" height="1024" rx="200" fill="#D6ECF0"/><g transform="translate(512 512) scale(1.15) translate(-512 -512)"><rect x="262" y="371" width="110" height="360" rx="55" fill="#1C5A8C"/><rect x="457" y="251" width="110" height="480" rx="55" fill="#1C5A8C"/><rect x="652" y="371" width="110" height="360" rx="55" fill="#1C5A8C"/><rect x="212" y="689" width="600" height="84" rx="42" fill="#96741F"/></g></svg>`;
 }
 
 function normalizeCloudProviderUi(provider?: CloudSyncProvider | null): "self_hosted" | "webdav" {
