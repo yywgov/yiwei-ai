@@ -258,7 +258,7 @@ def compile_resources(manifest_path, extra_pkgs):
     res_sources.append(("app", os.path.join(GEN, "app", "src", "main", "res")))
     # plugin res: network security config is now canonically named
     # yiwei_network_security_config.xml at the source (renamed 2026-11-28;
-    # the old maam_* copy workaround is deleted). Fail loudly if it goes missing.
+    # the old legacy copy workaround is deleted). Fail loudly if it goes missing.
     plugin_res = os.path.join(MB, "plugin-res")
     shutil.rmtree(plugin_res, ignore_errors=True)
     shutil.copytree(os.path.join(PLUGIN, "src", "main", "res"), plugin_res)
@@ -266,7 +266,7 @@ def compile_resources(manifest_path, extra_pkgs):
     assert os.path.isfile(os.path.join(xml_dir, "yiwei_network_security_config.xml")), \
         "missing yiwei_network_security_config.xml in plugin res"
     assert not any(f.startswith("maam_") for f in os.listdir(xml_dir)), \
-        "stale maam_* network config still present"
+        "stale legacy network config still present"
     res_sources.append(("plugin", plugin_res))
     # tauri-plugin-notification res (v0.6.0): drawable/ic_transparent.xml.
     # Its Kotlin code references R.drawable.ic_transparent, so the package

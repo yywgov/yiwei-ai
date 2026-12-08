@@ -682,7 +682,7 @@ async fn connect_upstream_for_request(
       remote
         .write_all(req.as_bytes())
         .await
-        .map_err(|e| format!("发送上游 CONNECT 失败: {e}"))?;
+        .map_err(|e| format!("发送代理 CONNECT 失败: {e}"))?;
       let (resp_buf, resp_end) = read_http_head(&mut remote).await?;
       let status_line = std::str::from_utf8(&resp_buf[..resp_end])
         .unwrap_or_default()
@@ -695,7 +695,7 @@ async fn connect_upstream_for_request(
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
       if !(200..300).contains(&code) {
-        return Err(format!("上游 HTTP 代理拒绝 CONNECT: {status_line}"));
+        return Err(format!("HTTP 代理拒绝 CONNECT: {status_line}"));
       }
       return Ok((remote, true, resp_buf[resp_end..].to_vec()));
     } else {

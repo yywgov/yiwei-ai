@@ -3,7 +3,7 @@
 /* 一维AI 玻璃岛（React 19 岛）专用样式。只作用于 #yiwei-glass-root 内。
    Tailwind v4 的 preflight 在 @layer base 里，App 现有手写 CSS 是无层样式，
    按层叠规则无层样式优先，因此现有界面不受 preflight 影响。
-   玻璃后的背景只用纯色扁平色块（上游规则：无渐变、无图、无 SVG、无 CSS filter），
+   玻璃后的背景只用纯色扁平色块（玻璃规则：无渐变、无图、无 SVG、无 CSS filter），
    供 WebGL2 引擎折射；无 WebGL2 时各组件自带纯 CSS 磨砂样子。 */
 
 #yiwei-glass-root {

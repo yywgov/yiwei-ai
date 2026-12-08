@@ -2172,10 +2172,6 @@ async fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
   updater::open_external_url(&app, &url).await
 }
 
-#[tauri::command]
-async fn get_community_qr(force: Option<bool>) -> Result<updater::CommunityQrInfo, String> {
-  updater::fetch_community_qr(force.unwrap_or(false)).await
-}
 
 #[tauri::command]
 async fn window_control(
@@ -2445,7 +2441,7 @@ pub fn run() {
         // 转成 panic，穿过 JNI 就是 SIGABRT，用户只看到闪退。
         // 现在：记日志 + 弹原生对话框明示原因，然后正常返回 Ok(())——
         // 没有窗口也能跑事件循环，对话框照常显示，用户点“退出应用”才结束。
-        // （2026-12-08 合并上游 v0.6.0：失败时仍走降级；成功时保留上游新增的
+        // （2026-12-08 合并 v0.6.0：失败时仍走降级；成功时保留 v0.6.0 新增的
         // iOS 缩放与前台恢复时触发云同步拉取。）
         let mobile_wv = match tauri::WebviewWindowBuilder::new(
           app,
@@ -2624,7 +2620,6 @@ pub fn run() {
       reset_site_adapter_overrides,
       check_for_updates,
       download_and_install_update,
-      get_community_qr,
       window_control,
       open_external_url,
       export_sync_bundle,

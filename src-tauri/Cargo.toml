@@ -1,5 +1,5 @@
 # 一维AI — 仅 Android 版
-# 从叠号 (ldjx7/multi-agent-account-manager, Apache-2.0) fork，
+# 基于 Apache-2.0 开源项目 fork，
 # 已删除 macOS / Windows / iOS 专属依赖（global-shortcut、WebView2、objc2/WKWebView、
 # arboard、open、reqwest-desktop 等）。Android 构建只用 mobile 分支。
 [package]
@@ -39,7 +39,7 @@ tauri-plugin-notification = "2.8.1"
 # Android-only：启动失败降级用的 JNI 直通（Rust 侧弹原生对话框/Toast）。
 # jni / ndk-context 本来就是 tauri 的传递依赖，版本与 Cargo.lock 一致，
 # 加为直接依赖只是为了在 lib.rs 里合法调用，不引入新版本。
-# 下面的 reqwest / tokio-tungstenite / rustls / webpki-roots 是上游 v0.6.0
+# 下面的 reqwest / tokio-tungstenite / rustls / webpki-roots 是 v0.6.0
 # 新增的移动端依赖（协议客户端、代理池、云同步用），随合并带入。
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "system-proxy", "json", "query", "gzip", "deflate"] }

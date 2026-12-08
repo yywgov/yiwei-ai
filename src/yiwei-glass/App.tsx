@@ -120,7 +120,7 @@ function detectWebGL2(): boolean {
 
 /**
  * 无 WebGL2 时的开关兜底（原生样式）。
- * 上游 Switch / RangeSlider 只有 WebGL canvas 渲染、无 CSS 样子，
+ * 组件库的 Switch / RangeSlider 只有 WebGL canvas 渲染、无 CSS 样子，
  * 无 WebGL2 时会隐形但仍可点——按计划 §5.3 记下来并按原有样式兜底，
  * 而不是硬塞看不见的控件。
  */
@@ -1037,7 +1037,7 @@ function SettingsPage({
         </div>
         <p className="mt-2 text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">
           默认值 22px / 185% / 1 / 28px。饱和与高光作用于 CSS 兜底面；
-          引擎内部饱和度为上游定值，不改。
+          引擎内部饱和度为引擎定值，不改。
         </p>
       </GlassCard>
 
@@ -1055,7 +1055,7 @@ function SettingsPage({
           className="w-full"
         />
         <p className="mt-2 text-xs text-neutral-500 dark:text-neutral-400">
-          快速为上游 Emil Kowalski 时序（setGlassTempo）。
+          快速为组件库默认的快速时序（setGlassTempo）。
         </p>
       </GlassCard>
 

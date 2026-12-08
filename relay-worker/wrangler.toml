@@ -2,10 +2,8 @@ name = "yiwei-sync-relay"
 main = "src/index.js"
 compatibility_date = "2026-01-01"
 
-routes = [
-  { pattern = "sync.yiwei7.qzz.io", custom_domain = true }
-]
-
+# 未配自定义域名：中转默认不启用，部署后走 workers.dev 子域名；
+# 如需自有域名，在此加 routes（不要用他人的域名）。
 [[durable_objects.bindings]]
 name = "RELAY_DROPS"
 class_name = "RelayDropDO"

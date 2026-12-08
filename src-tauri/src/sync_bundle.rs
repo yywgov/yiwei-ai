@@ -28,7 +28,7 @@ pub const SYNC_BUNDLE_VERSION: u32 = 1;
 pub const PBKDF2_ITERATIONS: u32 = 120_000;
 pub const MAX_SYNC_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_RELAY_BODY_BYTES: usize = 2 * 1024 * 1024;
-// 一维AI：默认不接任何第三方中转。原作者的中转地址已移除；
+// 一维AI：默认不接任何第三方中转。默认中转地址已移除；
 // 如需跨网同步，请用 relay-worker/ 自建，或在编译时传入 YIWEI_RELAY_URL。
 pub const OFFICIAL_RELAY_URL: &str = match option_env!("YIWEI_RELAY_URL") {
   Some(v) => v,
@@ -2243,7 +2243,7 @@ mod tests {
     assert!(normalize_cloudflare_slot_target("https://sync.example.workers.dev", "bad/slot", "12345678").is_err());
 
     assert_eq!(
-      normalize_github_gist_id("https://gist.github.com/ldjx7/0123456789abcdef0123456789abcdef")
+      normalize_github_gist_id("https://gist.github.com/example/0123456789abcdef0123456789abcdef")
         .unwrap()
         .as_deref(),
       Some("0123456789abcdef0123456789abcdef")

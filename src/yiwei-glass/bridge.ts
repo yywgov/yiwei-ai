@@ -20,7 +20,7 @@ export interface YiweiGlassBridge {
 export interface GlassParams {
   /** 模糊 px，默认 22。 */
   blur: number;
-  /** 饱和 %，默认 185。作用于 CSS 兜底面；引擎内部饱和度为上游定值，不改。 */
+  /** 饱和 %，默认 185。作用于 CSS 兜底面；引擎内部饱和度为引擎定值，不改。 */
   sat: number;
   /** 高光 0–2，默认 1。作用于 CSS 兜底面。 */
   hi: number;

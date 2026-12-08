@@ -2744,7 +2744,7 @@ fn ensure_cue_callback_scheme_registered(app_data_dir: &Path) -> Result<(), Stri
   let url_types_json =
     r#"[{"CFBundleURLName":"Cue Auth Callback","CFBundleURLSchemes":["cuedev"]}]"#;
   let plutil_args: [&[&str]; 5] = [
-    &["-replace", "CFBundleIdentifier", "-string", "com.ldjx.accountmanager.cue-relay"],
+    &["-replace", "CFBundleIdentifier", "-string", "me.yiwei.ai.cue-relay"],
     &["-replace", "CFBundleName", "-string", "一维AI"],
     &["-replace", "CFBundleDisplayName", "-string", "一维AI"],
     &["-replace", "LSUIElement", "-bool", "true"],
@@ -3377,7 +3377,7 @@ fn classify_proxy_probe_status(code: u16) -> Result<(), String> {
     451 => Err("地区受限不可用 (HTTP 451)".to_string()),
     403 => Err("被目标站拦截或地区封锁 (HTTP 403)".to_string()),
     429 => Err("出口 IP 被限流 (HTTP 429)".to_string()),
-    500..=599 => Err(format!("上游或目标站异常 (HTTP {code})")),
+    500..=599 => Err(format!("远端服务异常 (HTTP {code})")),
     _ => Ok(()),
   }
 }
