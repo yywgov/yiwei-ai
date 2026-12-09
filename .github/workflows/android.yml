@@ -29,7 +29,7 @@ jobs:
         uses: android-actions/setup-android@v4
       - name: Install Android platform and build tools
         run: |
-          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -maxdepth 2 -name sdkmanager -type f | sort -V | tail -1)
+          SDKMANAGER=$(command -v sdkmanager || find "$ANDROID_HOME/cmdline-tools" -maxdepth 3 -name sdkmanager -type f | sort -V | tail -1)
           "$SDKMANAGER" "platforms;android-37" "build-tools;36.0.0" "build-tools;37.0.0"
           if [ -d "$ANDROID_HOME/ndk" ] && [ -n "$(ls "$ANDROID_HOME/ndk")" ]; then
             NDK_DIR=$(ls -d "$ANDROID_HOME"/ndk/*/ | sort -V | tail -1)
