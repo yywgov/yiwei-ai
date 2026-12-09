@@ -51,7 +51,8 @@ jobs:
           sed -i 's/compileSdk = 37/compileSdk = 36/; s/targetSdk = 37/targetSdk = 36/' src-tauri/gen/android/app/build.gradle.kts
           npx tauri android build --debug
       - name: Upload debug APK
+        # Tauri 2.12 打的是 universal 包，不在 apk/debug/ 而在 apk/universal/debug/
         uses: actions/upload-artifact@v4
         with:
           name: yiwei-ai-debug-apk
-          path: src-tauri/gen/android/app/build/outputs/apk/debug/app-debug.apk
+          path: src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
