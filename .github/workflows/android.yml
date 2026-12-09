@@ -24,7 +24,22 @@ jobs:
           distribution: temurin
           java-version: "17"
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        # v3 已坏：它会跑 `sdkmanager tools`，而 Google 已下架 tools 包（exit 1）。
+        # v4.0.2 起不再装 tools 包。
+        uses: android-actions/setup-android@v4
+      - name: Install Android platform and build tools
+        run: |
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -maxdepth 2 -name sdkmanager -type f | sort -V | tail -1)
+          "$SDKMANAGER" "platforms;android-37" "build-tools;36.0.0" "build-tools;37.0.0"
+          if [ -d "$ANDROID_HOME/ndk" ] && [ -n "$(ls "$ANDROID_HOME/ndk")" ]; then
+            NDK_DIR=$(ls -d "$ANDROID_HOME"/ndk/*/ | sort -V | tail -1)
+          else
+            "$SDKMANAGER" "ndk;30.0.16248370"
+            NDK_DIR="$ANDROID_HOME/ndk/30.0.16248370"
+          fi
+          echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "Using NDK: $NDK_DIR"
       - name: Install frontend deps and build
         run: |
           npm ci
